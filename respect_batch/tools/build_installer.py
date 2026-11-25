@@ -19,7 +19,7 @@ def build(payload, makensis):
     with output.open('rb') as fp:
         sha = hashlib.file_digest(fp, 'sha256').hexdigest()
     manifest = dict(application='batch', flavor='batch', version=info['version'], build_sha256=info['sha256'],
-                    sha256=sha, bytes=output.stat().st_size, url='', notes='支持按服务商选择转发线路，可从批次日志复制转发任务编号查询分阶段诊断。', mandatory=False)
+                    sha256=sha, bytes=output.stat().st_size, url='', notes='支持按后台策略由客户机上传转发任务的参考图，支持 CY 豆包临时存储和兼容模型的素材 R2。', mandatory=False)
     (payload / 'release.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     print(output)
     return manifest

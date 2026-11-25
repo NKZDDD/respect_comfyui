@@ -275,7 +275,7 @@ def build(provider_id: str, api_key: str, base_url: str = "",
                          f"别名: {'、'.join(ALIASES) or '无'}）")
     from .. import provider_relay
     if provider_relay.route(api_key):
-        return provider_relay.Relay(cls, api_key)
+        return provider_relay.Relay(cls, api_key, proxy)
     return cls(api_key=api_key, base_url=base_url, proxy=proxy, timeout=timeout)
 
 

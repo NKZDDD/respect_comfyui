@@ -20,7 +20,7 @@ def route(key):
 
 
 def ticket(pid, key):
-    _, owner, kid, revision, field = key.split("|")
+    _, owner, kid, revision, field = key.split("|")[:5]
     return owner, {"provider": pid, "key_id": kid, "revision": revision, "field": field}
 
 
@@ -137,9 +137,21 @@ def retrieve(owner, job, dest, cancel=None, poll_interval=5, poll_timeout=2400, 
 class Relay:
     per_account_serial = False  # Credentials and upstream concurrency belong to the server.
 
-    def __init__(self, cls, key):
+    def __init__(self, cls, key, proxy=""):
         self.adapter = cls()
+        self.proxy = proxy
+        parts = key.split("|")
+        self.reference_rules = json.loads(base64.urlsafe_b64decode(parts[5])) if len(parts) > 5 else {}
         self.owner, self.params = ticket(cls.id, key)
+
+    def needs_url(self, model="", media="image"):
+        return model not in self.reference_rules and self.adapter.needs_url(model, media)
+
+    def accepts_url(self, model="", media="image"):
+        return model not in self.reference_rules and self.adapter.accepts_url(model, media)
+
+    def needs_bytes(self, model=""):
+        return model not in self.reference_rules and self.adapter.needs_bytes(model)
 
     def __getattr__(self, name):
         return getattr(self.adapter, name)
@@ -160,18 +172,46 @@ class Relay:
             return relay_transport.call(self.owner, action, dict(job=job, **fields))
 
         try:
+            mode = self.reference_rules.get(task.model, "auto")
+            if task.refs and mode.endswith("_r2") and not self.adapter.accepts_url(task.model, kind):
+                raise ApiError("此模型的适配器不接收自有 R2 图片链接，请管理员调整参考图线路", kind=TASK_FATAL)
             payload = dict(vars(task), refs=[inline(r) for r in task.refs])
+            uploads = []
+            if mode in ("client_native", "client_r2"):
+                from .relay_ref_upload import reference_data
+                for slot, ref in enumerate(payload["refs"]):
+                    if mode == "client_r2" and ref.startswith("https://"):
+                        continue  # Validated against this account's managed R2 prefix at submit.
+                    data, metadata = reference_data(ref, self.proxy)
+                    payload["refs"][slot] = "relay-ref:" + metadata["digest"]
+                    uploads.append((slot, data, metadata))
             raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
             if len(raw) > 160 * 1024 * 1024:
                 raise ApiError("转发任务及参考素材超过 160 MiB，尚未提交生成", kind=TASK_FATAL)
             reply = call(
                 "open",
                 **self.params,
+                **({"reference_mode": mode} if mode != "auto" else {}),
                 kind=kind,
                 model=task.model,
                 checksum=hashlib.sha256(raw).hexdigest(),
             )
             if reply["state"] == "upload":
+                for slot, data, metadata in uploads:
+                    from .relay_ref_upload import put_reference
+                    if cancel and cancel():
+                        raise ApiError("参考图上传已取消，尚未提交生成", kind=TASK_FATAL)
+                    log(f"由客户机上传第 {slot + 1} 张参考图")
+                    deadline = time.monotonic() + 90
+                    while True:
+                        try:
+                            ticket_data = call("reference", slot=slot, **metadata)
+                            break
+                        except Exception as exc:
+                            if getattr(exc, "code", "") != "relay_busy" or time.monotonic() >= deadline or (cancel and cancel()):
+                                raise
+                            time.sleep(2)
+                    put_reference(ticket_data, data, self.proxy)
                 for offset in range(0, len(raw), CHUNK):
                     if cancel and cancel():
                         raise ApiError("转发已停止，尚未生成", kind=TASK_FATAL)
@@ -214,6 +254,8 @@ class Relay:
                         "route_changed",
                         "assignment_changed",
                         "relay_payload",
+                        "storage_denied",
+                        "storage_sign_failed",
                         "quota_exhausted",
                         "relay_busy",
                         "relay_unavailable",
