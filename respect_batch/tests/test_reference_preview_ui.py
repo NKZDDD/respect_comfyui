@@ -125,6 +125,43 @@ def test_preview_failure_is_visible_and_does_not_remove_reference(page):
     assert page.evaluate('buildSpec().refs') == ['D:/missing.png']
 
 
+def test_draft_survives_navigation_and_clears_only_after_confirmation(page):
+    from base64 import b64decode
+    pixel = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j0zsAAAAASUVORK5CYII=')
+    page.route('**/api/file?*', lambda r: r.fulfill(content_type='image/png', body=pixel))
+    page.route('**/api/upload?*', lambda r: r.fulfill(json=dict(ok=True, path='D:/uploads/ref.png', name='ref.png')))
+    page.locator('#cards textarea').fill('保留这行提示词')
+    drop_image(page, '#sharedDrop')
+    drop_image(page, '#cards .cd')
+    playwright.expect(page.locator('#cards .thumbs img')).to_have_count(1)
+    page.select_option('#kind', 'video')
+    page.select_option('#model', 'm2')
+    page.locator('#folderSection').evaluate('(e)=>e.open=true')
+    page.locator('#btnAddLibrary').click()
+    page.locator('#libraries input:not([webkitdirectory])').set_input_files(
+        dict(name='ref.png', mimeType='image/png', buffer=pixel))
+    playwright.expect(page.locator('#libraries img')).to_have_count(1)
+    page.select_option('#libraryMode', 'random')
+    page.goto('about:blank')
+    page.go_back()
+    page.reload()
+    playwright.expect(page.locator('#cards textarea')).to_have_value('保留这行提示词')
+    playwright.expect(page.locator('#sharedThumbs img')).to_have_count(1)
+    playwright.expect(page.locator('#cards .thumbs img')).to_have_count(1)
+    playwright.expect(page.locator('#libraries img')).to_have_count(1)
+    assert page.locator('#model').input_value() == 'm2'
+    assert page.locator('#libraryMode').input_value() == 'random'
+    page.once('dialog', lambda d: d.dismiss())
+    page.get_by_role('button', name='清除草稿').click()
+    playwright.expect(page.locator('#cards textarea')).to_have_value('保留这行提示词')
+    page.once('dialog', lambda d: d.accept())
+    page.get_by_role('button', name='清除草稿').click()
+    page.reload()
+    playwright.expect(page.locator('#managed-login')).not_to_be_visible()
+    playwright.expect(page.locator('#cards textarea')).to_have_value('')
+    assert not page.locator('#sharedThumbs img,#cards .thumbs img,#libraries img').count()
+
+
 def test_retry_button_submits_only_the_existing_result_identity(page):
     data = dict(ok=True, id='run-1', status='已完成', seconds=100, message='下载失败', logs=[],
         counts={'总数':1,'完成':0,'失败':1,'未发':0,'跳过':0,'进行中':0,'待跑':0},

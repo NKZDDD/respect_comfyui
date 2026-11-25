@@ -251,7 +251,7 @@
     <div class="cards" id="cards"></div>
     <div class="row" style="margin-top:9px">
       <button class="ghost" id="btnAdd" title="新增任务，沿用上一条提示词">＋ 加一条</button>
-      <button class="ghost mini" id="btnClear">清空</button>
+      <button class="ghost mini" id="btnClear">清除草稿</button>
       <span class="hint">想批量：把写好的一段文字粘进任意一个框，会自动拆成多条</span>
     </div>
   </div>
@@ -362,6 +362,48 @@ let SHARED=[];                 // 全批共用参考图 [{path,name}]
 let TASKS=[{prompt:'',refs:[]}];
 let PICK_TARGET=null;          // 文件选择框这次是给谁选的
 let LIBRARIES=[], LIB_LOADING=false, RUNNING=false;
+// Drafts belong to one account and browser tab. Image bytes stay in the local upload cache.
+let draftKey='', draftTimer, draftStorageError=false;
+function saveDraft(){
+  clearTimeout(draftTimer);
+  if(!draftKey)return;
+  try{
+    if(TASKS.some(t=>t.prompt||t.refs.length||t.output_folder)||SHARED.length||LIBRARIES.length||VIDEO_REFS.length){
+      sessionStorage.setItem(draftKey,JSON.stringify({tasks:TASKS,shared:SHARED,libraries:LIBRARIES,
+        videos:VIDEO_REFS,mode:$('#libraryMode').value,kind:$('#kind').value,model:$('#model').value}));
+    }else sessionStorage.removeItem(draftKey);
+    draftStorageError=false;
+  }catch{
+    if(!draftStorageError) toast('浏览器未能保存草稿，离开前请保留当前页面。');
+    draftStorageError=true;
+  }
+}
+function draftChanged(){
+  clearTimeout(draftTimer);
+  if(draftKey)draftTimer=setTimeout(saveDraft,200);
+}
+function emptyDraft(){
+  resetTaskList(); SHARED=[]; VIDEO_REFS=[]; LIBRARIES=[]; PICK_TARGET=null;
+  $('#libraryMode').selectedIndex=0;
+  msg('#libraryMsg',true,'');
+}
+function openDraft(owner){
+  const key='respect.batch.draft.v1:'+owner;
+  if(key===draftKey)return {kind:$('#kind').value,model:$('#model').value};
+  saveDraft(); emptyDraft(); pendingSubmission=null; draftKey=key;
+  try{
+    const d=JSON.parse(sessionStorage.getItem(key));
+    if(!d)return {};
+    const refs=v=>Array.isArray(v)&&v.every(r=>r&&typeof r.path==='string'&&typeof r.name==='string');
+    if(!Array.isArray(d.tasks)||!d.tasks.length||!d.tasks.every(t=>t&&typeof t.prompt==='string'&&refs(t.refs))
+        ||!refs(d.shared)||!refs(d.videos)||!Array.isArray(d.libraries)||!d.libraries.every(refs))throw Error();
+    TASKS=d.tasks; SHARED=d.shared; VIDEO_REFS=d.videos; LIBRARIES=d.libraries;
+    if([...$('#libraryMode').options].some(o=>o.value===d.mode))$('#libraryMode').value=d.mode;
+    return d;
+  }catch{toast('当前标签页的任务草稿无法读取');return {};}
+}
+window.addEventListener('pagehide',saveDraft);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)saveDraft();});
 
 async function api(p,b){
   const r = await fetch(p, b ? {method:'POST',headers:{...sessionHeaders(),'Content-Type':'application/json'},
@@ -375,9 +417,9 @@ function msg(box, ok, text){ const b=$(box); b.innerHTML='';
   if(text) b.appendChild(el('div','msg '+(ok?'ok':'bad'), text)); }
 
 /* ══════════════════════ 启动 ══════════════════════ */
-async function boot(){
+async function boot(owner='local'){
   const d = await api('/api/boot');
-  if(!d.ok){msg('#releaseNotice',false,d.msg||'程序启动失败，请重新打开');return;}
+  if(!d.ok){msg('#releaseNotice',false,d.msg||'程序启动失败，请重新打开');if(owner!=='local')throw Error('boot');return;}
   RELEASE=!!d.distribution; PREVIEW=!!d.preview;
   document.body.classList.toggle('distribution',RELEASE);
   if(RELEASE){
@@ -417,7 +459,15 @@ async function boot(){
   drawTemplates(); drawProviders(); drawLimits();
   /* @admin-end */
   }
-  onProv(); render(); drawLibraries();
+  const previous=openDraft(owner);
+  onProv();
+  if(previous.kind && [...$('#kind').options].some(o=>o.value===previous.kind)){
+    $('#kind').value=previous.kind; onKind();
+    if([...$('#model').options].some(o=>o.value===previous.model)){
+      $('#model').value=previous.model; onModel();
+    }
+  }
+  render(); drawLibraries(); drawVideoRefs();
   window.BatchModelStats?.mount();
   poll();
 }
@@ -612,6 +662,7 @@ async function importLibrary(files, into){
   }
 }
 function drawLibraries(){
+  draftChanged();
   const box=$('#libraries'); box.innerHTML='';
   // An old import success message must not survive removing its library.
   if(!LIB_LOADING && $('#libraryMsg .ok')){
@@ -694,13 +745,14 @@ function refWarn(){
 
 /* ══════════════════════ 3 任务卡片 ══════════════════════ */
 function render(){
+  draftChanged();
   const box=$('#cards'); box.innerHTML='';
   TASKS.forEach((t,i)=>{
     const cd=el('div','cd');
     cd.appendChild(el('div','n',String(i+1)));
     const ta=el('textarea');
     ta.value=t.prompt; ta.rows=1; ta.placeholder='写这一条要生成什么…';
-    ta.oninput=e=>{ t.prompt=e.target.value; autoGrow(e.target); updateGo(); };
+    ta.oninput=e=>{ t.prompt=e.target.value; draftChanged(); autoGrow(e.target); updateGo(); };
     ta.onmouseup=()=>{ ta.dataset.userH=String(ta.offsetHeight); };
     ta.onpaste=e=>onPaste(e,i);
     cd.appendChild(ta);
@@ -1082,7 +1134,7 @@ $('#model').onchange=onModel;
 $('#conc').oninput=concNote;
 $('#repeat').oninput=updateGo;
 $('#btnAddLibrary').onclick=()=>{LIBRARIES.push([]); drawLibraries(); updateGo();};
-$('#libraryMode').onchange=updateGo;
+$('#libraryMode').onchange=()=>{draftChanged();updateGo();};
 $('#assignFolder').onclick=()=>assignOutputFolder(false);
 $('#clearFolder').onclick=()=>assignOutputFolder(true);
 $('#btnAdd').onclick=()=>{
@@ -1092,7 +1144,10 @@ $('#btnAdd').onclick=()=>{
   prompt.focus();
   prompt.select();
 };
-$('#btnClear').onclick=()=>{ resetTaskList(); render(); };
+$('#btnClear').onclick=()=>{
+  if(!confirm('清除当前草稿的全部提示词、参考图、参考视频和素材库？已提交的批次会保留。'))return;
+  emptyDraft(); saveDraft(); render(); drawLibraries(); drawVideoRefs();
+};
 $('#btnRun').onclick=e=>{if(e.detail<2) startRun();};
 $('#batchPicker').onchange=e=>selectRun(e.target.value);
 $('#btnStop').onclick=async()=>{
@@ -1102,13 +1157,14 @@ $('#btnStop').onclick=async()=>{
 };
 $('#btnNewBatch').onclick=()=>{
   if(LIB_LOADING || submitting) return;
-  resetTaskList(); SHARED=[]; VIDEO_REFS=[]; LIBRARIES=[];
+  emptyDraft(); saveDraft();
   render(); drawLibraries(); drawVideoRefs();
   $('#model').focus();
   $('#model').scrollIntoView({block:'center',behavior:'smooth'});
 };
 window.addEventListener('focus',()=>{if(CFG && !document.body.classList.contains('managed-locked')) poll();});
 function drawVideoRefs(){
+ draftChanged();
  const box=$('#videoRefList');box.innerHTML='';VIDEO_REFS.forEach((r,i)=>{const row=el('div','row');row.appendChild(el('span','',`${i+1}. ${r.name}`));const del=el('button','mini','移除');del.onclick=()=>{VIDEO_REFS.splice(i,1);drawVideoRefs();};row.appendChild(del);box.appendChild(row);});
 }
 $('#videoPick').onchange=async()=>{

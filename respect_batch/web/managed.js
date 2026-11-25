@@ -77,7 +77,6 @@ async function managedStatus(load=false){
     pageSession=state.diagnostic_session||'';
     try{sessionStorage.setItem('batchDiagnosticSession',pageSession);}catch{}
     failureStage='workspace_load_failed';
-    document.body.classList.remove('managed-locked');
     $('#managed-name').textContent=state.user.username;
     $('#managed-adapter').textContent=state.adapter?.version?`适配包 ${state.adapter.version}`:'';
     $('#managed-refresh').title='同步账号授权、服务商适配包和模型参数';
@@ -90,9 +89,12 @@ async function managedStatus(load=false){
     if(state.task_history_error)$('#managed-usage').textContent+=' · '+state.task_history_error;
     $('#managed-refresh').disabled=RUNNING;
     $('#managed-logout').disabled=RUNNING;
-    if(load||wasLocked||(!RUNNING&&managedAdapter!==(state.adapter?.sha256||''))){
-      await boot();managedAdapter=state.adapter?.sha256||'';
+    const owner='account:'+state.user.username;
+    if(load||wasLocked||draftKey!=='respect.batch.draft.v1:'+owner||(!RUNNING&&managedAdapter!==(state.adapter?.sha256||''))){
+      if(draftKey!=='respect.batch.draft.v1:'+owner)document.body.classList.add('managed-locked');
+      await boot(owner);managedAdapter=state.adapter?.sha256||'';
     }
+    document.body.classList.remove('managed-locked');
     msg('#releaseNotice',false,(state.issues||[]).join('；'));
     if(wasLocked)notePage('ready');
   }catch(e){
@@ -108,7 +110,6 @@ $('#managed-signin').onsubmit=async e=>{
     const result=await api('/api/auth/login',{username:form.elements.username.value,password:form.elements.password.value});
     form.elements.password.value='';
     if(!result.ok){$('#managed-error').textContent=result.msg||'登录失败';return;}
-    SHARED=[];VIDEO_REFS=[];LIBRARIES=[];pendingSubmission=null;resetTaskList();
     await managedStatus(true);
   }catch(e){$('#managed-error').textContent='登录连接失败，请重试';}
   finally{button.disabled=false;}

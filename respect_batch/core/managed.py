@@ -14,7 +14,7 @@ import requests
 from . import distribution, paths, managed_usage, production_diagnostics, login_diagnostics, task_history
 
 AUTH_URL = 'https://login.respect.chat'
-VERSION = '2026.11.25.1'
+VERSION = '2026.11.25.2'
 COOKIE = 'respect_batch_login'
 
 
