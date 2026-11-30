@@ -194,7 +194,9 @@ class AkeProvider(Provider):
             ]
         if audios:
             body["reference_audios"] = [{"url": ref} for ref in audios]
-        if model.startswith("wan3.0-") and "prompt_extend" in task.extra:
+        if model in ("wan3.0-video", "wan-3.0-video"):
+            body["prompt_extend"] = False
+        elif model.startswith("wan3.0-") and "prompt_extend" in task.extra:
             body["prompt_extend"] = bool(task.extra["prompt_extend"])
 
         # 官方 2026-09-08 文档：这两条新线路使用独立的扁平参考字段。
