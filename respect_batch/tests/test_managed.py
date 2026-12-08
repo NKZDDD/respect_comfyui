@@ -23,6 +23,10 @@ def grants():
 
 @pytest.fixture
 def online(sandbox, monkeypatch):
+    from core import updates
+    updater = updates.UpdateManager()
+    monkeypatch.setattr(updates, 'manager', updater)
+    monkeypatch.setattr(updater, 'check', updater.status)
     for name in ('REGISTRY', 'ALIASES', 'SOURCES'):
         monkeypatch.setattr(providers, name, dict(getattr(providers, name)))
     m = managed.Manager()
@@ -112,6 +116,30 @@ def test_quota_checked_before_adapter_and_completed_under_same_id(online, monkey
     reports = usage.pending('account-a')
     assert len(calls) == 3 and calls[-1] == 'generation'
     assert [(r['status'], r['event_id']) for r in reports] == [('completed', calls[1])]
+
+
+def test_video_billing_retrieves_original_hold(online, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from core import billing_media
+    task = SimpleNamespace(kind='video', provider='demo', model='clip', duration=8,
+                           dest=tmp_path/'clip.mp4', meta={})
+    assignment = dict(owner='account-a',assignment_id='assignment',key_name='test',key_id='test')
+    reserved = []
+    def reserve(owner, event_id, item):
+        reserved.append((event_id,item))
+        return True
+    with pytest.raises(OSError):
+        with usage.tracking(assignment, task, reserve):
+            usage.begin()
+            usage.note('submitted','upstream-123')
+            raise OSError('download interrupted')
+    assert task.usage['status']=='pending'
+    monkeypatch.setattr(billing_media,'mp4_duration_ms',lambda dest: 7500)
+    retrieved = usage.complete_download('account-a',task.usage,task.dest)
+    usage.complete_download('account-a',retrieved,task.dest)
+    [event] = usage.pending('account-a')
+    assert reserved == [(event['event_id'],dict(provider='demo',model='clip',kind='video',units=8))]
+    assert event['status']=='completed' and event['output_ms']==7500
 
 
 def test_refresh_revocation_overlap_and_account_switch(online):

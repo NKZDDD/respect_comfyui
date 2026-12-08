@@ -9,10 +9,11 @@ from urllib.parse import quote, urlsplit
 from . import distribution
 
 OPTION_KEYS = ("sizes", "default_size", "ratios", "default_ratio", "durations",
-               "default_duration", "resolutions", "default_resolution", "max_video_refs", "min_refs", "max_refs", "ref_mode")
+               "default_duration", "resolutions", "default_resolution", "max_video_refs", "max_audio_refs",
+               "supports_audio_refs", "supports_video_refs", "min_refs", "max_refs", "ref_mode", "video_upload_route")
 TASK_KEYS = {"model", "kind", "provider", "tasks", "refs", "ref_slots", "ref_pick_mode",
              "size", "ratio", "duration", "resolution", "repeat", "concurrency",
-             "max_retry", "skip_existing", "out_dir", "video_refs"}
+             "max_retry", "skip_existing", "out_dir", "video_refs", "audio_refs"}
 
 
 def catalog() -> list:
@@ -45,6 +46,8 @@ def public_boot() -> dict:
     return {"ok": True, "distribution": True, "preview": bool(profile.get("preview")),
             "providers": [caps], "templates": [],
             "config": {"providers": {"preset": {"api_key": "configured"}},
+                       "video_upload_upgrade": (cfg.get("upload") or {}).get("backend") == "managed" and not (cfg.get("upload") or {}).get("max_video_bytes"),
+                       "relay_video_parts": bool((cfg.get("upload") or {}).get("relay_video_parts")),
                        "defaults": cfg["defaults"], "limits": {"global": cfg["limits"]["global"]}},
             "default_out_dir": paths.default_out_dir(), "data_dir": "",
             "upload_ready": uploader.configured(cfg.get("upload")),
@@ -96,16 +99,31 @@ def prepare(raw: dict) -> tuple[dict, dict]:
             raise ValueError("提示词必须是文字")
         check_refs(row.get("refs", []))
     opts = item["options"]
+    audios = out.get("audio_refs", [])
+    check_refs(audios, assets.AUDIO_MIME)
+    if audios:
+        cap = opts.get("max_audio_refs")
+        if item["kind"] != "video" or (cap is None and not opts.get("supports_audio_refs")) or (cap is not None and len(audios) > cap):
+            raise ValueError("当前模型不支持该数量的参考音频")
+        storage = cfg.get("upload") or {}
+        from . import uploader
+        if not uploader.configured(storage) or storage.get("backend") == "aicopy":
+            raise ValueError("参考音频需要可用的对象存储，请检查账号的 R2 上传授权")
     videos = out.get("video_refs", [])
     check_refs(videos, assets.VIDEO_EXT)
-    if videos and (item["kind"] != "video" or len(videos) > opts.get("max_video_refs", 0)):
-        raise ValueError("当前模型不支持该数量的参考视频")
     if videos:
-        from .uploader import configured
-        if cfg.get('upload', {}).get('backend') == 'managed':
-            raise ValueError('当前后台上传只支持参考图片和音频，暂不支持参考视频')
-        if not configured(cfg.get("upload")) or cfg.get("upload", {}).get("backend") == "aicopy":
-            raise ValueError("发行包尚未配置参考视频上传服务，请联系管理员")
+        from . import uploader
+        cap = opts.get("max_video_refs")
+        if item["kind"] != "video" or (cap is None and not opts.get("supports_video_refs")) or (cap is not None and len(videos) > cap):
+            raise ValueError("当前模型不支持该数量的参考视频")
+        if opts.get("video_upload_route") in ("auto", "client_native"):
+            raise ValueError("该服务商的视频需走 R2，请管理员选择素材上传线路并刷新配置")
+        storage = cfg.get("upload") or {}
+        if not uploader.configured(storage) or storage.get("backend") == "aicopy":
+            raise ValueError("参考视频需要可用的对象存储，请检查账号的 R2 上传授权")
+        if storage.get("backend") == "managed" and (not storage.get("max_video_bytes")
+                or (opts.get("video_upload_route") == "server_r2" and not storage.get("relay_video_parts"))):
+            raise ValueError("请管理员升级服务端以支持参考视频，然后刷新后台配置与模型")
     for key, choices in (("size", "sizes"), ("ratio", "ratios"),
                          ("duration", "durations"), ("resolution", "resolutions")):
         value = out.get(key)
@@ -170,10 +188,23 @@ def redact(value, profile=None):
 
     def clean(v, hide_source=True):
         if isinstance(v, dict):
-            return {k: ("Respect" if k == "provider" else
-                        model_labels.get(x, clean(x)) if k == "model" and isinstance(x, str)
-                        else clean(x, hide_source and k not in user_fields))
-                    for k, x in v.items() if str(k).lower() not in hidden_fields}
+            result = {}
+            for k, x in v.items():
+                if str(k).lower() in hidden_fields:
+                    continue
+                if k == 'provider':
+                    result[k] = 'Respect'
+                elif k == 'model' and isinstance(x, str):
+                    result[k] = model_labels.get(x, clean(x))
+                elif k in ('video_refs', 'audio_refs') and isinstance(x, list):
+                    from . import assets
+                    # Local cache filenames are part of the submitted inputs, including vendor names.
+                    result[k] = [clean(ref, not (isinstance(ref, str) and '://' not in ref
+                                                 and not ref.startswith(('data:', '//', '\\\\'))
+                                                 and assets.readable(ref))) for ref in x]
+                else:
+                    result[k] = clean(x, hide_source and k not in user_fields)
+            return result
         if isinstance(v, (list, tuple)):
             return [clean(x, hide_source) for x in v]
         if isinstance(v, str):

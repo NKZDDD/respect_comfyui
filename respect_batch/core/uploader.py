@@ -224,6 +224,29 @@ def _aicopy_url(path: str, cfg: dict, max_side: int, fmt: str, log: Callable) ->
     raise ApiError("小裴图片上传未返回可用的 HTTPS 链接", kind=TASK_FATAL)
 
 
+def _managed_put(cfg, data, mime, label, log, *, ticket=None):
+    from . import managed
+    import requests
+    from urllib.parse import urlsplit
+    if not configured(cfg):
+        raise ApiError(unavailable_reason(cfg), kind=TASK_FATAL)
+    if ticket is None:
+        ticket = managed.manager.storage_ticket(cfg, data, mime)
+    url, public = ticket.get('upload_url', ''), ticket.get('public_url', '')
+    if any(urlsplit(v).scheme != 'https' or not urlsplit(v).hostname for v in (url, public)):
+        raise ApiError('后台未返回有效上传授权', kind=TASK_FATAL)
+    try:
+        # Match Studio managed R2 uploads: inherit system/environment proxies.
+        with requests.Session() as session:
+            response = session.put(url, data=data, headers={'Content-Type': mime}, timeout=(10, 120), allow_redirects=False)
+        if response.status_code not in (200, 201, 204):
+            raise ApiError(f'{label}上传失败（HTTP {response.status_code}）', kind=TASK_FATAL)
+    except requests.RequestException:
+        raise ApiError(f'{label}上传连接失败，请重试') from None
+    log(f'{label}上传完成')
+    return public
+
+
 def to_url(path: str, cfg: dict, *, project_root: str = "", max_side: int = 0,
            fmt: str = "", log: Callable = print) -> str:
     """本地图片 → 公网 URL。命中缓存就不重复上传。
@@ -234,28 +257,10 @@ def to_url(path: str, cfg: dict, *, project_root: str = "", max_side: int = 0,
     if not os.path.isfile(path):
         raise ApiError(f"参考图文件不存在: {path}")
     if cfg.get('backend') == 'managed':
-        from . import managed
-        import requests
-        from urllib.parse import urlsplit
-        if not configured(cfg):
-            raise ApiError(unavailable_reason(cfg), kind=TASK_FATAL)
         data, mime, _, _ = encode_ref(path, max_side=max_side, fmt=fmt)
         if len(data) > 25 * 1024 * 1024:
             raise ApiError('参考图超过后台上传限制，请缩小图片', kind=TASK_FATAL)
-        ticket = managed.manager.storage_ticket(cfg, data, mime)
-        url, public = ticket.get('upload_url', ''), ticket.get('public_url', '')
-        if any(urlsplit(v).scheme != 'https' or not urlsplit(v).hostname for v in (url, public)):
-            raise ApiError('后台未返回有效上传授权', kind=TASK_FATAL)
-        try:
-            # Match Studio managed R2 uploads: inherit system/environment proxies.
-            with requests.Session() as session:
-                response = session.put(url, data=data, headers={'Content-Type': mime}, timeout=(10, 120), allow_redirects=False)
-            if response.status_code not in (200, 201, 204):
-                raise ApiError(f'参考图上传失败（HTTP {response.status_code}）', kind=TASK_FATAL)
-        except requests.RequestException:
-            raise ApiError('参考图上传连接失败，请重试') from None
-        log('参考图上传完成')
-        return public
+        return _managed_put(cfg, data, mime, '参考图', log)
     if cfg.get("backend") == "aicopy":
         return _aicopy_url(path, cfg, max_side, fmt, log)
     if not configured(cfg):
@@ -294,12 +299,43 @@ def to_url(path: str, cfg: dict, *, project_root: str = "", max_side: int = 0,
     return url
 
 
+def audio_to_url(path: str, cfg: dict, log: Callable = print) -> str:
+    from .assets import AUDIO_MIME, MAX_AUDIO_BYTES
+    if path.startswith(("https://", "http://")):
+        return path
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in AUDIO_MIME or not configured(cfg) or cfg.get("backend") == "aicopy":
+        raise ApiError("请使用支持的参考音频格式并配置对象存储", kind=TASK_FATAL)
+    with open(path, "rb") as stream:
+        data = stream.read(MAX_AUDIO_BYTES + 1)
+    if not 0 < len(data) <= MAX_AUDIO_BYTES:
+        raise ApiError("参考音频为空或超过 25 MB", kind=TASK_FATAL)
+    if cfg.get("backend") == "managed":
+        return _managed_put(cfg, data, AUDIO_MIME[ext], "参考音频", log)
+    digest = hashlib.sha256(data).hexdigest()
+    prefix = (cfg.get("prefix") or "respect").strip("/")
+    return put(cfg, data, f"{prefix}/audio/{digest}{ext}")
+
+
 def video_to_url(path: str, cfg: dict, log: Callable = print) -> str:
     """Reference video bytes must never pass through image conversion or an image host."""
     if path.startswith(("https://", "http://")):
         return path
     if not configured(cfg) or cfg.get("backend") == "aicopy":
         raise ApiError("参考视频需要对象存储上传配置，图片图床不能用于视频。", kind=TASK_FATAL)
+    if cfg.get("backend") == "managed":
+        from . import assets, managed
+        mime = assets.VIDEO_MIME.get(os.path.splitext(path)[1].lower())
+        with open(path, "rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not mime or not 0 < size <= min(assets.MAX_VIDEO_BYTES, cfg.get("max_video_bytes") or 0):
+                raise ApiError("参考视频格式或大小不符合当前后台的上传限制", kind=TASK_FATAL)
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+            stream.seek(0)
+            ticket = managed.manager.sign_storage(cfg, digest.hexdigest(), size, mime)
+            return _managed_put(cfg, stream, mime, "参考视频", log, ticket=ticket)
     h = _sha(path, 0, "video")
     hit = _cache_get("", h)
     if hit:

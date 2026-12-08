@@ -19,9 +19,12 @@ STATS = {'ok': True, 'models': [
 
 
 @pytest.fixture
-def page():
+def page(request):
     with playwright.sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        channel = getattr(request, 'param', None)
+        if channel == 'msedge' and not Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe').exists():
+            pytest.skip('需要安装 Edge 以验证 AAC 音轨')
+        browser = p.chromium.launch(headless=True, channel=channel)
         page = browser.new_page(viewport=dict(width=1280, height=900))
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
@@ -48,6 +51,92 @@ def page():
         yield page
         assert not errors
         browser.close()
+
+
+@pytest.mark.parametrize(('page', 'codec'), [(None, 'libopus'), ('msedge', 'aac')], indirect=['page'])
+def test_mp4_extract_selected_audio_interval(page, tmp_path, codec):
+    import io
+    import math
+    import shutil
+    import struct
+    import subprocess
+    import wave
+
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        pytest.skip('需要 ffmpeg 生成双音测试素材')
+    video = tmp_path / 'tones.mp4'
+    subprocess.run([ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'color=s=16x16:r=5:d=2',
+                    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+                    '-f', 'lavfi', '-i', 'sine=frequency=880:duration=1',
+                    '-filter_complex', '[1:a][2:a]concat=n=2:v=0:a=1[a]', '-map', '0:v', '-map', '[a]',
+                    '-c:v', 'libx264', '-c:a', codec, str(video)], check=True)
+    page.evaluate("CAPS[0].video.model_options.m1.max_audio_refs=2;CFG.__uploadReady=true")
+    page.locator('#kind').select_option('video')
+    page.locator('#model').select_option('m1')
+    page.locator('#mp4Clip summary').click()
+    page.locator('#clipFile').set_input_files(video)
+    add = page.locator('#clipAdd')
+    playwright.expect(add).to_be_enabled()
+    payloads = []
+    def upload(route):
+        payloads.append(route.request.post_data_buffer)
+        route.fulfill(json=dict(ok=True, path='D:/uploads/clip.wav', name='clip.wav'))
+    page.route('**/api/upload?*', upload)
+    page.locator('#clipStart').fill('3')
+    add.click()
+    playwright.expect(page.locator('#clipStatus')).to_contain_text('有效时间段')
+    assert not payloads
+    page.locator('#clipStart').fill('1.25')
+    page.locator('#clipEnd').fill('1.75')
+    add.click()
+    playwright.expect(page.locator('#audioRefList audio')).to_have_count(1)
+    assert page.evaluate('buildSpec().audio_refs') == ['D:/uploads/clip.wav']
+    assert len(payloads) == 1
+    with wave.open(io.BytesIO(payloads[0]), 'rb') as clip:
+        assert (clip.getnchannels(), clip.getsampwidth(), clip.getframerate(), clip.getnframes()) == (1, 2, 24000, 12000)
+        pcm = [v for (v,) in struct.iter_unpack('<h', clip.readframes(12000))]
+    crossings = sum(a <= 0 < b for a,b in zip(pcm, pcm[1:]))
+    assert math.isclose(crossings / .5, 880, abs_tol=5)
+
+
+def test_original_video_selection_preview_and_model_switch(page):
+    page.evaluate("CAPS[0].video.model_options.m1.max_video_refs=1;CFG.__uploadReady=true")
+    page.locator('#kind').select_option('video')
+    page.locator('#model').select_option('m1')
+    data = bytes(4) + b'ftypisom' + bytes(64)
+    def upload(route):
+        assert route.request.post_data_buffer == data
+        route.fulfill(json=dict(ok=True, path='D:/uploads/original.mp4', name='original.mp4'))
+    page.route('**/api/upload?*', upload)
+    page.locator('#videoPick').set_input_files(dict(name='original.mp4', mimeType='video/mp4', buffer=data))
+    playwright.expect(page.locator('#videoRefList video')).to_have_count(1)
+    assert page.evaluate('buildSpec().video_refs') == ['D:/uploads/original.mp4']
+    page.locator('#model').select_option('m2')
+    playwright.expect(page.locator('#videoPick')).to_be_hidden()
+    assert not page.evaluate('buildSpec().video_refs')
+    page.locator('#model').select_option('m1')
+    assert page.evaluate('buildSpec().video_refs') == ['D:/uploads/original.mp4']
+    page.locator('#videoRefList button').click()
+    assert not page.evaluate('buildSpec().video_refs')
+
+
+def test_video_reference_audio_switching_and_removal(page):
+    page.evaluate("CAPS[0].video.model_options.m1.max_audio_refs=2;CFG.__uploadReady=true")
+    page.locator('#kind').select_option('video')
+    page.locator('#model').select_option('m1')
+    playwright.expect(page.locator('#audioPick')).to_be_visible()
+    page.route('**/api/upload?*', lambda r: r.fulfill(json={
+        'ok': True, 'path': 'D:/uploads/test.wav', 'name': 'test.wav'}))
+    page.locator('#audioPick').set_input_files(dict(name='test.wav', mimeType='audio/wav', buffer=b'RIFFtestWAVE'))
+    playwright.expect(page.locator('#audioRefList audio')).to_have_count(1)
+    assert page.evaluate('buildSpec().audio_refs') == ['D:/uploads/test.wav']
+    page.locator('#model').select_option('m2')
+    playwright.expect(page.locator('#audioPick')).to_be_hidden()
+    assert page.evaluate('buildSpec().audio_refs') is None
+    page.locator('#model').select_option('m1')
+    page.locator('#audioRefList button').click()
+    assert page.evaluate('buildSpec().audio_refs') is None
 
 
 def test_login_diagnostics_offline_page_replays_once_after_local_recovery(page):

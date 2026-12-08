@@ -103,6 +103,174 @@ def test_release_uses_selected_key_and_runs_batch(locked, tmp_path, monkeypatch,
     assert json.loads(manifest)["tasks"][0]["provider"] == "Respect"
 
 
+def test_reference_audio_uses_managed_ticket_and_original_bytes(tmp_path, monkeypatch):
+    import requests
+    from core import assets, managed, uploader
+
+    data = b'fLaCfixture'
+    path = assets.save(data, 'voice.flac')['path']
+    cfg = dict(backend='managed', enabled=True, revision='r')
+    def ticket(actual_cfg, body, mime):
+        assert actual_cfg == cfg and body == data and mime == 'audio/flac'
+        return dict(upload_url='https://put.invalid/audio', public_url='https://get.invalid/audio')
+    monkeypatch.setattr(managed.manager, 'storage_ticket', ticket)
+    def put(session, url, **kw):
+        assert url == 'https://put.invalid/audio'
+        assert kw['data'] == data and kw['headers']['Content-Type'] == 'audio/flac'
+        result = requests.Response()
+        result.status_code = 200
+        return result
+    monkeypatch.setattr(requests.Session, 'put', put)
+    assert uploader.audio_to_url(path, cfg) == 'https://get.invalid/audio'
+    with pytest.raises(ValueError, match='格式'):
+        assets.save(b'invalid', 'not_audio.wav')
+
+
+@pytest.mark.parametrize('name,header,mime', [('clip.mp4', bytes(4)+b'ftyp', 'video/mp4'),
+    ('clip.mov', bytes(4)+b'moov', 'video/quicktime'), ('clip.webm', bytes.fromhex('1a45dfa3'), 'video/webm')])
+def test_managed_video_upload(name, header, mime, tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import requests
+    from core import assets, managed, uploader
+
+    folder = tmp_path / 'video-import'
+    folder.mkdir()
+    monkeypatch.setattr(assets, 'uploads_dir', lambda: str(folder))
+    data = header + bytes(1024 * 1024)
+    with pytest.raises(ValueError, match='完整'):
+        assets.save_video_stream(io.BytesIO(data), len(data) + 1, name)
+    assert list(folder.iterdir()) == []
+    path = assets.save_video_stream(io.BytesIO(data), len(data), name)['path']
+    assert assets.content_type(path) == mime
+    cfg = dict(backend='managed', enabled=True, revision='r', max_video_bytes=assets.MAX_VIDEO_BYTES)
+    def sign(config, digest, size, content_type):
+        assert (config, digest, size, content_type) == (cfg, hashlib.sha256(data).hexdigest(), len(data), mime)
+        return dict(upload_url='https://put.invalid/video', public_url='https://get.invalid/video')
+    def put(session, url, **kw):
+        assert url == 'https://put.invalid/video' and kw['headers']['Content-Type'] == mime
+        assert kw['data'].read() == data
+        response = requests.Response()
+        response.status_code = 200
+        return response
+    monkeypatch.setattr(managed.manager, 'sign_storage', sign)
+    monkeypatch.setattr(requests.Session, 'put', put)
+    assert uploader.video_to_url(path, cfg) == 'https://get.invalid/video'
+
+
+def test_video_audio_shared_upload_and_model_validation(locked, tmp_path, monkeypatch):
+    from core import assets, uploader
+
+    raw = request_spec(locked)
+    row = next(m for m in locked['models'] if m['id'] == raw['model'])
+    row['options']['max_audio_refs'] = 1
+    audio = assets.save(b'RIFF' + bytes(4) + b'WAVE' + bytes(64), 'voice.wav')['path']
+    raw.update(audio_refs=[audio, audio])
+    with pytest.raises(ValueError, match='数量'):
+        release.prepare(raw)
+    raw['audio_refs'] = [audio]
+    row['options']['max_audio_refs'] = 0
+    with pytest.raises(ValueError, match='数量'):
+        release.prepare(raw)
+    row['options']['max_audio_refs'] = 1
+    locked['config']['upload']['backend'] = 'r2'
+    row['options']['max_video_refs'] = 1
+    video = assets.save(bytes(4) + b'ftyp' + bytes(64), 'clip.mp4')['path']
+    raw.update(video_refs=[video, video])
+    with pytest.raises(ValueError, match='数量'):
+        release.prepare(raw)
+    raw.update(video_refs=[video])
+    uploaded, sent = [], []
+    def upload(path, cfg, log):
+        uploaded.append(path)
+        return 'https://storage.invalid/' + Path(path).suffix[1:]
+    class Provider:
+        name = 'test'
+        def generate_video(self, task, dest, **kwargs):
+            sent.append((task.extra['video_refs'], task.extra['audio_refs']))
+            Path(dest).write_bytes(bytes(1024))
+            return {}
+        def needs_url(self, *args):
+            return False
+        def needs_bytes(self, *args):
+            return False
+        def accepts_url(self, *args):
+            return False
+        def capabilities(self):
+            return {'video': {}}
+    monkeypatch.setattr(uploader, 'audio_to_url', upload)
+    monkeypatch.setattr(uploader, 'video_to_url', upload)
+    monkeypatch.setattr(providers, 'build', lambda *args, **kwargs: Provider())
+    raw.update(repeat=2, concurrency=2, max_retry=0, out_dir=str(tmp_path / 'out'))
+    run = batch.start(raw, {})
+    deadline = time.monotonic() + 5
+    while run.status in ('排队中', '跑批中') and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert run.counts()['完成'] == 2, [t.row() for t in run.tasks]
+    assert sorted(uploaded) == sorted([video, audio])
+    assert sent == [(['https://storage.invalid/mp4'], ['https://storage.invalid/wav'])] * 2
+
+
+def test_reference_video_requires_storage_grant_and_server_capability(locked):
+    from core import assets
+    spec = request_spec(locked)
+    row = next(m for m in locked['models'] if m['id'] == spec['model'])
+    row['options'].update(max_video_refs=None, supports_video_refs=True)
+    spec['video_refs'] = [assets.save(bytes(4) + b'ftyp', 'reference.mp4')['path']]
+    storage = dict(backend='managed', enabled=False, revision='r')
+    locked['config']['upload'] = storage
+    with pytest.raises(ValueError, match='R2'):
+        release.prepare(spec)
+    storage['enabled'] = True
+    with pytest.raises(ValueError, match='升级服务端'):
+        release.prepare(spec)
+    storage['max_video_bytes'] = assets.MAX_VIDEO_BYTES
+    release.prepare(spec)
+    for mode in ('auto', 'client_native'):
+        row['options']['video_upload_route'] = mode
+        with pytest.raises(ValueError, match='该服务商的视频需走 R2'):
+            release.prepare(spec)
+    row['options']['video_upload_route'] = 'client_r2'
+    release.prepare(spec)
+    row['options']['video_upload_route'] = 'server_r2'
+    with pytest.raises(ValueError, match='升级服务端'):
+        release.prepare(spec)
+    storage['relay_video_parts'] = True
+    release.prepare(spec)
+
+
+def test_reference_video_import_and_seek_over_http(tmp_path, monkeypatch):
+    from urllib.parse import urlencode
+    from core import managed, server
+    monkeypatch.setattr(distribution, 'ENABLED', False)
+    monkeypatch.setattr(managed, 'enabled', lambda: False)
+    monkeypatch.setattr(paths, 'data_dir', lambda: str(tmp_path))
+    with server.serve(port=0) as httpd:
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        def request(method, route, body=None, headers=None):
+            conn = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+            try:
+                conn.request(method, route, body=body, headers=headers or {})
+                response = conn.getresponse()
+                return response.status, response.getheader('Content-Range'), response.read()
+            finally:
+                conn.close()
+        try:
+            raw = bytes(4) + b'ftypisom' + bytes(range(64))
+            status, _, data = request('POST', '/api/upload?'+urlencode({'name':'原片%20.mp4'}), raw)
+            assert status == 200
+            metadata = json.loads(data)
+            assert metadata['name'] == '原片%20.mp4'
+            route = '/api/file?'+urlencode({'path':metadata['path']})
+            assert request('GET', route) == (200, None, raw)
+            assert request('GET', route, headers={'Range':'bytes=-5'}) == (206, f'bytes 71-75/{len(raw)}', raw[-5:])
+            assert request('GET', route, headers={'Range':'bytes=1000-'})[0] == 416
+        finally:
+            httpd.shutdown()
+            worker.join()
+
+
 def test_release_cannot_load_external_python(locked, tmp_path):
     marker = tmp_path / "executed"
     Path(paths.plugins_dir(), "inject.py").write_text(f"open({str(marker)!r}, 'w').write('bad')")

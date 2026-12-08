@@ -16,7 +16,7 @@ def remember(task_id, **resume):
     if task_id and managed_usage.active():
         if managed_usage.snapshot() is None:
             managed_usage.begin()
-        managed_usage.note('submitted', task_id)
+        managed_usage.note('submitted', task_id, resume)
 
 
 def discard():

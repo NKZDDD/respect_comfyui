@@ -226,6 +226,7 @@ def build_tasks(spec: dict) -> list:
                 duration=int(spec.get("duration") or 0),
                 resolution=spec.get("resolution") or "",
                 extra={**(spec.get("extra") or {}),
+                       **({"audio_refs": list(spec["audio_refs"])} if kind == "video" and spec.get("audio_refs") else {}),
                        **({"resolution": spec["resolution"]} if kind == "image" and spec.get("resolution") else {}),
                        **({"video_refs": list(spec["video_refs"])} if kind == "video" and spec.get("video_refs") else {})}))
     return tasks
@@ -260,6 +261,8 @@ class Run:
         self.ended = 0.0
         self._cancel = threading.Event()
         self._lock = threading.RLock()
+        self.media_lock = threading.Lock()
+        self.media_urls = {}
         self.logs: list = []
         self.log_path = os.path.join(paths.runs_dir(), self.id, "log.jsonl")
         self.manifest_path = os.path.join(paths.runs_dir(), self.id, "manifest.json")
@@ -313,6 +316,7 @@ class Run:
         write_json(self.manifest_path, release.redact({
             "id": self.id, "status": self.status, "message": self.message,
             "account_id": self.cfg.get('_usage', {}).get('owner', ''),
+            "public_model": self.cfg.get('_public_model', ''),
             # spec 里不落 lines（可能几百行）和任何凭据
             # tasks/lines 不落：每条的提示词和参考图在下面 tasks 里已经有了，
             # 重复一份只会让 manifest 大一倍。凭据更是一个字都不能落。
@@ -321,7 +325,8 @@ class Run:
             "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.started)),
             "seconds": round((self.ended or time.time()) - self.started, 1),
             "counts": self.counts(),
-            "tasks": [t.row() for t in self.tasks],
+            "full_prompts": True,
+            "tasks": [{**t.row(), "prompt": t.prompt, "history_sequence": t.history_sequence} for t in self.tasks],
         }, self._private_profile))
 
     def retry_download(self, idx: int) -> None:
@@ -345,7 +350,7 @@ class Run:
                     session.save_item(source, task.dest, log=lambda text: self.log(text, task.idx))
                     if task.usage:
                         task.usage = managed_usage.complete_download(
-                            self.cfg.get('_usage', {}).get('owner', ''), task.usage)
+                            self.cfg.get('_usage', {}).get('owner', ''), task.usage, task.dest)
                 task.status, task.error, task.error_kind = '完成', '', ''
                 task.download_retry = None
                 self.log(f'[{idx}] 原结果已取回，未重新生成', idx)
@@ -379,7 +384,7 @@ class Run:
         return True
 
 
-def _dispatch(prov, task: Task, run: Run, log: Callable, resolved: list) -> dict:
+def _dispatch(prov, task: Task, run: Run, log: Callable, resolved: list, media_refs) -> dict:
     """按 kind 调对应的生成方法。参考图已经是这一家要的形式了。"""
     if task.kind == "image":
         t = ImageTask(prompt=task.prompt, refs=resolved,
@@ -388,11 +393,7 @@ def _dispatch(prov, task: Task, run: Run, log: Callable, resolved: list) -> dict
         return prov.generate_image(
             t, task.dest, log=log, cancel=run.cancelled,
             poll_timeout=int(run.spec.get("poll_timeout") or 900)) or {}
-    extra = dict(task.extra)
-    if extra.get("video_refs"):
-        from .uploader import video_to_url
-        extra["video_refs"] = [video_to_url(v, run.cfg.get("upload") or {}, log=log)
-                               for v in extra["video_refs"]]
+    extra = {**task.extra, **media_refs}
     t = VideoTask(prompt=task.prompt, refs=resolved,
                   duration=task.duration or 5, ratio=task.ratio or "9:16",
                   model=task.model, resolution=task.resolution, extra=extra)
@@ -401,7 +402,7 @@ def _dispatch(prov, task: Task, run: Run, log: Callable, resolved: list) -> dict
         poll_timeout=int(run.spec.get("poll_timeout") or 2400)) or {}
 
 
-def _tracked_dispatch(prov, task, run, log, resolved):
+def _tracked_dispatch(prov, task, run, log, resolved, media_refs):
     from . import managed, managed_usage
     assignment = run.cfg.get('_usage')
     if not assignment and managed.enabled():
@@ -413,12 +414,12 @@ def _tracked_dispatch(prov, task, run, log, resolved):
         except managed.LoginRequired as exc:
             task.status = '未发'
             raise ApiError(str(exc), kind=BATCH_FATAL) from None
-    with managed_usage.tracking(assignment, task, reserve=managed.manager.reserve_quota):
+    with managed_usage.tracking(assignment, task, reserve=managed.manager.reserve_quota, run=run):
         if assignment:
             # Some downloaded adapters use their own HTTP client. Reserve the
             # attempt before entering their code so those calls are counted too.
             managed_usage.begin()
-        result = _dispatch(prov, task, run, log, resolved)
+        result = _dispatch(prov, task, run, log, resolved, media_refs)
         task.meta = result or {}
         return result
 
@@ -474,6 +475,22 @@ def _execute(run: Run, task: Task, prov, resolve: Callable, max_retry: int) -> N
                         raise ApiError(str(exc), kind=BATCH_FATAL) from None
                 production_diagnostics.stage('references')
                 resolved = [resolve(r, log) for r in task.refs]
+                media_refs = {}
+                if task.kind == "video":
+                    from .uploader import audio_to_url, video_to_url
+                    for field, upload in (("video_refs", video_to_url), ("audio_refs", audio_to_url)):
+                        for ref in task.extra.get(field, []):
+                            if field == "video_refs" and hasattr(prov, "reference_rules"):
+                                mode = prov.reference_rules.get(task.model, "auto")
+                                if mode == "server_r2":
+                                    media_refs.setdefault(field, []).append(ref)
+                                    continue
+                                if mode != "client_r2":
+                                    raise ApiError("该服务商的视频需走 R2，请管理员选择素材上传线路", kind=TASK_FATAL)
+                            with run.media_lock:
+                                if ref not in run.media_urls:
+                                    run.media_urls[ref] = upload(ref, run.cfg.get("upload") or {}, log=log)
+                                media_refs.setdefault(field, []).append(run.media_urls[ref])
                 production_diagnostics.stage('submit')
 
                 pool = getattr(run, "account_pool", None)
@@ -487,7 +504,7 @@ def _execute(run: Run, task: Task, prov, resolve: Callable, max_retry: int) -> N
                                             run.spec.get("base_url") or "", run.spec.get("proxy") or "",
                                             int(run.spec.get("timeout") or 900),
                                             adapter_sha256=run.cfg.get('_adapter_sha256', ''))
-                    meta = _tracked_dispatch(p, task, run, log, resolved)
+                    meta = _tracked_dispatch(p, task, run, log, resolved, media_refs)
                     if acct:
                         accounts.bump(task.provider, acct.label)
 
@@ -503,7 +520,7 @@ def _execute(run: Run, task: Task, prov, resolve: Callable, max_retry: int) -> N
             return
         except ApiError as exc:
             task.error, task.error_kind = str(exc), exc.kind
-            if exc.err_code == 'quota_exhausted':
+            if exc.err_code in ('quota_exhausted', 'money_exhausted', 'price_missing', 'billing_client_required'):
                 task.status, task.ended = '未发', time.time()
                 log(f'[{task.idx}] {exc}')
                 return
@@ -587,6 +604,7 @@ def start(spec: dict, cfg: dict, *, previous_runs=()) -> Run:
     public_model = spec.get("model")
     if distribution.ENABLED:
         spec, cfg = release.prepare(spec)
+        cfg['_public_model'] = public_model
     tasks = build_tasks(spec)
     run = Run(tasks, spec, cfg)
     if distribution.ENABLED:
@@ -679,6 +697,11 @@ def start(spec: dict, cfg: dict, *, previous_runs=()) -> Run:
 
     if not run.save_history(tasks):
         return stop_now('无法暂存本批任务记录，释放客户端数据盘空间后再提交')
+
+    try:
+        run.write_manifest()
+    except OSError:
+        return stop_now('无法保存本批提交记录，请检查客户端数据目录后重试')
 
     def worker(t: Task) -> None:
         try:

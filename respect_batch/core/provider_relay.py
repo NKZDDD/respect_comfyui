@@ -19,6 +19,11 @@ def route(key):
     return isinstance(key, str) and key.startswith(PREFIX)
 
 
+def reference_rules(key):
+    parts = key.split("|")
+    return json.loads(base64.urlsafe_b64decode(parts[5])) if len(parts) > 5 else {}
+
+
 def ticket(pid, key):
     _, owner, kid, revision, field = key.split("|")[:5]
     return owner, {"provider": pid, "key_id": kid, "revision": revision, "field": field}
@@ -140,8 +145,7 @@ class Relay:
     def __init__(self, cls, key, proxy=""):
         self.adapter = cls()
         self.proxy = proxy
-        parts = key.split("|")
-        self.reference_rules = json.loads(base64.urlsafe_b64decode(parts[5])) if len(parts) > 5 else {}
+        self.reference_rules = reference_rules(key)
         self.owner, self.params = ticket(cls.id, key)
 
     def needs_url(self, model="", media="image"):
@@ -176,6 +180,23 @@ class Relay:
             if task.refs and mode.endswith("_r2") and not self.adapter.accepts_url(task.model, kind):
                 raise ApiError("此模型的适配器不接收自有 R2 图片链接，请管理员调整参考图线路", kind=TASK_FATAL)
             payload = dict(vars(task), refs=[inline(r) for r in task.refs])
+            videos = []
+            manifest = []
+            if mode == "server_r2" and task.extra.get("video_refs"):
+                from .assets import MAX_VIDEO_BYTES, VIDEO_MIME
+                for ref in task.extra["video_refs"]:
+                    path = Path(ref)
+                    mime = VIDEO_MIME.get(path.suffix.lower())
+                    size = path.stat().st_size
+                    if not mime or not 0 < size <= MAX_VIDEO_BYTES:
+                        raise ApiError("参考视频格式或大小不符合素材 R2 限制", kind=TASK_FATAL)
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for block in iter(lambda: stream.read(CHUNK), b""):
+                            digest.update(block)
+                    manifest.append(dict(mime=mime, size=size, digest=digest.hexdigest()))
+                    videos.append(path)
+                payload["extra"] = dict(task.extra, video_refs=["relay-video:" + v["digest"] for v in manifest])
             uploads = []
             if mode in ("client_native", "client_r2"):
                 from .relay_ref_upload import reference_data
@@ -195,8 +216,17 @@ class Relay:
                 kind=kind,
                 model=task.model,
                 checksum=hashlib.sha256(raw).hexdigest(),
+                **({"videos": manifest} if manifest else {}),
             )
             if reply["state"] == "upload":
+                for slot, path in enumerate(videos):
+                    with path.open("rb") as stream:
+                        offset = 0
+                        for block in iter(lambda: stream.read(CHUNK), b""):
+                            if cancel and cancel():
+                                raise ApiError("参考视频上传已取消，尚未提交生成", kind=TASK_FATAL)
+                            call("part", video_slot=slot, offset=offset, data=base64.b64encode(block).decode())
+                            offset += len(block)
                 for slot, data, metadata in uploads:
                     from .relay_ref_upload import put_reference
                     if cancel and cancel():
@@ -217,8 +247,9 @@ class Relay:
                         raise ApiError("转发已停止，尚未生成", kind=TASK_FATAL)
                     data = base64.b64encode(raw[offset : offset + CHUNK]).decode()
                     call("part", offset=offset, data=data)
-        except ApiError:
+        except ApiError as exc:
             submitted.discard()
+            exc.not_submitted = True
             raise
         except Exception as exc:
             if getattr(exc, "code", "") in ("relay_conflict", "already_submitted"):
@@ -254,15 +285,22 @@ class Relay:
                         "route_changed",
                         "assignment_changed",
                         "relay_payload",
+                        "reference_mode",
                         "storage_denied",
                         "storage_sign_failed",
                         "quota_exhausted",
+                        "money_exhausted",
+                        "price_missing",
+                        "billing_client_required",
+                        "billing_item_invalid",
                         "relay_busy",
                         "relay_unavailable",
                         "quota_event_closed",
                     ):
                         submitted.discard()
-                        raise ApiError(str(exc), kind=TASK_FATAL, err_code=code) from exc
+                        error = ApiError(str(exc), kind=TASK_FATAL, err_code=code)
+                        error.not_submitted = code != "quota_event_closed"
+                        raise error from exc
                     raise ApiError(str(exc), kind=TASK_FATAL, err_code="submitted_pending") from exc
         return retrieve(self.owner, job, dest, cancel, poll_interval, poll_timeout, log)
 

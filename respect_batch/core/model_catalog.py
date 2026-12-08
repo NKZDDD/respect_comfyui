@@ -273,6 +273,10 @@ def _from_schema(schema):
     kinds = schema.get('reference_types')
     if isinstance(kinds, list) and kinds:
         up = {str(x).upper() for x in kinds}
+        if 'AUDIO' in up:
+            out['supports_audio_refs'] = True
+        if 'VIDEO' in up:
+            out['supports_video_refs'] = True
         for word, target in (('VIDEO', 'max_video_refs'),
                              ('AUDIO', 'max_audio_refs')):
             if word not in up:
@@ -302,7 +306,8 @@ def _from_toplevel(row):
     elif isinstance(v, list) and v:
         out['resolutions'] = [str(x) for x in v]
     for key, target in (('max_reference_images', 'max_refs'),
-                        ('n_max', 'n_max')):
+                        ('max_reference_videos', 'max_video_refs'),
+                        ('max_reference_audios', 'max_audio_refs'), ('n_max', 'n_max')):
         if isinstance(row.get(key), int):          # null / None 不算声明
             out[target] = row[key]
     v = row.get('supported_quality_values')

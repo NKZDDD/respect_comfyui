@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -21,10 +22,12 @@ import threading
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse
+from pathlib import Path
 
 from . import (accounts, assets, batch, config, distribution, paths, providers,
                release, templates, uploader, model_catalog, managed, updates, network)
+from .store import read_json
 
 _RUNS: dict[str, batch.Run] = {}
 _ACTIVE = {"跑批中", "排队中", "下载中"}
@@ -63,6 +66,75 @@ def _json_bytes(obj) -> bytes:
     return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 
 
+def _history_media(refs, external_label):
+    images = []
+    for ref in refs or []:
+        if not isinstance(ref, str) or '://' in ref or ref.startswith(('data:', '\\\\', '//')):
+            images.append(dict(name=external_label))
+            continue
+        image = dict(name=os.path.basename(ref))
+        if assets.readable(ref):
+            image['path'] = ref
+        images.append(image)
+    return images
+
+
+def _history_inputs(spec, public_model, rows, full_prompts):
+    settings = {key: spec[key] for key in ('size', 'ratio', 'duration', 'resolution', 'out_dir',
+                                            'concurrency', 'max_retry') if key in spec}
+    settings.update(kind=spec.get('kind') or 'image', model=public_model or spec.get('model', ''),
+                    provider='preset' if distribution.ENABLED else spec.get('provider', ''))
+    tasks = []
+    for row in rows:
+        error = row.get('error') or ''
+        check_original = ((row.get('usage') or {}).get('status') in ('pending', 'unknown', 'submitted', 'completed')
+                          or bool(row.get('can_retry_download'))
+                          or any(word in error for word in ('结果待确认', '结果下载失败', '待取回', '确认没扣过钱')))
+        tasks.append(dict(idx=row.get('idx'), prompt=row.get('prompt', ''), status=row.get('status', ''),
+                          check_original=check_original, out_dir=os.path.dirname(row.get('dest') or ''),
+                          images=_history_media(row.get('refs'), '外部参考图')))
+    return dict(ok=True, settings=settings, full_prompts=full_prompts, tasks=tasks,
+                videos=_history_media(spec.get('video_refs'), '外部参考视频'),
+                audios=_history_media(spec.get('audio_refs'), '外部参考音频'))
+
+
+def _batch_history(cookie, run_id=''):
+    with _LOCK, managed.manager.lock:
+        visible = {r.id: r for r in _visible_runs(cookie)}
+        owner = (managed.manager.user or {}).get('id') if managed.enabled() else ''
+    if managed.enabled() and not owner:
+        raise managed.LoginRequired()
+    root = Path(paths.runs_dir())
+
+    def record(rid):
+        if not re.fullmatch(r'[0-9]{8}-[0-9]{6}-(?:[0-9a-f]{4}|[0-9a-f]{12})', rid):
+            return None
+        doc = read_json(str(root / rid / 'manifest.json'))
+        if isinstance(doc, dict) and doc.get('id') == rid and (doc.get('account_id') or '') == owner:
+            return doc
+        return None
+
+    if run_id:
+        live = visible.get(run_id)
+        if live:
+            return _history_inputs(live.spec, live.cfg.get('_public_model'),
+                                   ({**t.row(), 'prompt': t.prompt} for t in live.tasks), True)
+        doc = record(run_id)
+        if doc is None:
+            raise ValueError('该批次记录不存在或当前账号无权查看')
+        return _history_inputs(doc.get('spec', {}), doc.get('public_model'), doc.get('tasks', []),
+                               bool(doc.get('full_prompts')))
+    items = {r.id: dict(id=r.id, label=r.label, total=len(r.tasks)) for r in visible.values()}
+    for path in root.glob('*/manifest.json'):
+        rid = path.parent.name
+        if rid in items:
+            continue
+        doc = record(rid)
+        if doc:
+            items[rid] = dict(id=rid, label=doc.get('spec', {}).get('model', ''), total=len(doc.get('tasks', [])))
+    return dict(ok=True, runs=[items[k] for k in sorted(items, reverse=True)], recovery=bool(owner))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "RespectBatch"
 
@@ -82,6 +154,49 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionAbortedError):
             pass                              # 页面刷新时正常发生，不是错
+
+    def _video_preview(self, path):
+        with open(path, "rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            start, end = 0, size - 1
+            requested = self.headers.get("Range")
+            if requested is not None:
+                match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", requested)
+                if match and any(match.groups()):
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        if last:
+                            end = min(end, int(last))
+                    else:
+                        start = max(0, size - int(last))
+                else:
+                    start = size
+                if start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            self.send_response(206 if requested is not None else 200)
+            self.send_header("Content-Type", assets.content_type(path))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            if requested is not None:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            remaining = end - start + 1
+            self.send_header("Content-Length", str(remaining))
+            self.end_headers()
+            stream.seek(start)
+            try:
+                while remaining:
+                    chunk = stream.read(min(remaining, 256 * 1024))
+                    if not chunk:
+                        return
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
     def _ok(self, obj) -> None:
         self._send(200, _json_bytes(release.redact(obj)), "application/json; charset=utf-8")
@@ -121,8 +236,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers.get("Origin") not in (None, *[f"http://{h}" for h in hosts])):
             return deny("请从本程序打开的页面操作")
         allowed = ({"/api/upload", "/api/start", "/api/cancel", "/api/pick_dir", "/api/open", "/api/retry-download"}
-                   if post else {"/", "/index.html", "/api/boot", "/api/run", "/api/file"})
+                   if post else {"/", "/index.html", "/api/boot", "/api/run", "/api/batch-history", "/api/file"})
         if managed.enabled():
+            allowed.add('/api/recovery')
             allowed.add('/api/network')
             allowed |= ({'/api/auth/login', '/api/auth/logout', '/api/auth/refresh', '/api/auth/page'} if post else {'/api/auth/status'})
             allowed |= ({'/api/updates/check', '/api/updates/download', '/api/updates/install'} if post else {'/api/updates/status'})
@@ -130,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
                 allowed.add('/api/model-statistics')
         if distribution.ENABLED and route not in allowed:
             return deny("发行版未开放此功能")
-        if (post or route in ("/api/boot", "/api/run", "/api/model-statistics", "/api/network")) and not secrets.compare_digest(
+        if (post or route in ("/api/boot", "/api/run", "/api/batch-history", "/api/recovery", "/api/model-statistics", "/api/network")) and not secrets.compare_digest(
                 self.headers.get("X-Respect-Session", ""), _SESSION):
             return deny("页面已失效，请重新打开程序页面")
         if managed.enabled() and not route.startswith('/api/updates/') and route not in ('/', '/index.html', '/api/auth/login', '/api/auth/status', '/api/auth/page', '/api/network'):
@@ -208,6 +324,16 @@ class Handler(BaseHTTPRequestHandler):
                     "upload_ready": uploader.configured(cfg.get("upload") or {}),
                 })
 
+            if u.path == "/api/batch-history":
+                return self._ok(_batch_history(self.headers.get('Cookie'), q.get('run_id', [''])[0]))
+
+            if u.path == '/api/recovery' and managed.enabled():
+                from . import recovery
+                with managed.manager.lock:
+                    managed.manager.require(self.headers.get('Cookie'))
+                    entries = recovery.entries(managed.manager.user['id'], q.get('task_id', [''])[0])
+                return self._ok(dict(ok=True, entries=entries))
+
             if u.path == "/api/run":
                 with _LOCK:
                     visible = _visible_runs(self.headers.get('Cookie'))
@@ -227,6 +353,8 @@ class Handler(BaseHTTPRequestHandler):
                 path = (q.get("path") or [""])[0]
                 if not assets.readable(path):
                     return self._err("这个文件不给看", 403)
+                if Path(path).suffix.lower() in assets.VIDEO_EXT:
+                    return self._video_preview(path)
                 with open(path, "rb") as f:
                     return self._send(200, f.read(), assets.content_type(path))
 
@@ -253,8 +381,12 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/upload":
             try:
                 n = int(self.headers.get("Content-Length") or 0)
+                name = (parse_qs(u.query).get("name") or [""])[0]
+                if Path(name).suffix.lower() in assets.VIDEO_EXT:
+                    return self._ok({"ok": True, **assets.save_video_stream(self.rfile, n, name)})
+                if n < 0 or (Path(name).suffix.lower() in assets.AUDIO_MIME and n > assets.MAX_AUDIO_BYTES):
+                    return self._err("参考音频每个文件最多 25 MB", 400)
                 data = self.rfile.read(n) if n else b""
-                name = unquote((parse_qs(u.query).get("name") or [""])[0])
                 return self._ok({"ok": True, **assets.save(data, name)})
             except ValueError as exc:
                 return self._err(str(exc), 400)
@@ -360,6 +492,17 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/accounts":
                 pid = body.get("provider") or ""
                 return self._ok({"ok": True, "report": accounts.report(pid)})
+
+            if u.path == '/api/recovery' and managed.enabled():
+                from . import recovery
+                if set(body) != {'event_id'} or not isinstance(body['event_id'], str):
+                    raise ValueError('请选择原视频任务')
+                cookie = self.headers.get('Cookie')
+                with _LOCK, managed.manager.lock:
+                    managed.manager.require(cookie)
+                    owner, runs = managed.manager.user['id'], dict(_RUNS)
+                result = recovery.retrieve(owner, body['event_id'], cookie, runs)
+                return self._ok(dict(ok=True, path=result))
 
             if u.path == '/api/retry-download':
                 with _LOCK:

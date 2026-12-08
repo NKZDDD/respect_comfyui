@@ -21,6 +21,8 @@ def connection():
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=15)
     db.execute('CREATE TABLE IF NOT EXISTS reports(owner TEXT,event_id TEXT,sequence INTEGER,payload TEXT,dirty INTEGER,PRIMARY KEY(owner,event_id))')
+    db.execute('CREATE TABLE IF NOT EXISTS retrieval(owner TEXT,event_id TEXT,context TEXT NOT NULL,'
+               'saved TEXT NOT NULL DEFAULT \'\',PRIMARY KEY(owner,event_id))')
     try:
         with db:
             yield db
@@ -28,13 +30,25 @@ def connection():
         db.close()
 
 
-def persist(owner, event):
+def persist(owner, event, *, saved_path=''):
     global _error
     try:
         with _lock, connection() as db:
             db.execute('INSERT INTO reports VALUES(?,?,?,?,1) ON CONFLICT(owner,event_id) DO UPDATE SET '
                        'sequence=excluded.sequence,payload=excluded.payload,dirty=1',
                        (owner, event['event_id'], event['sequence'], json.dumps(event)))
+            ctx = _context.get()
+            if event['status'] in ('completed', 'failed') and not saved_path:
+                db.execute("DELETE FROM retrieval WHERE owner=? AND event_id=? AND saved=''",
+                           (owner, event['event_id']))
+            elif ctx and ctx.get('retrieval') and event.get('task_id'):
+                db.execute('INSERT INTO retrieval(owner,event_id,context) VALUES(?,?,?) '
+                           'ON CONFLICT(owner,event_id) DO UPDATE SET context=excluded.context',
+                           (owner, event['event_id'], json.dumps(ctx['retrieval'])))
+            if saved_path:
+                db.execute("INSERT INTO retrieval(owner,event_id,context,saved) VALUES(?,?,'{}',?) "
+                           "ON CONFLICT(owner,event_id) DO UPDATE SET saved=excluded.saved",
+                           (owner, event['event_id'], saved_path))
         _error = ''
     except (OSError, sqlite3.Error):
         _error = '用量记录暂存失败，请检查磁盘空间；已发任务不会重新提交'
@@ -59,7 +73,9 @@ def begin():
                  task_id='', status='attempted', resumed=False, started_at=now, updated_at=now)
     if ctx.get('reserve'):
         try:
-            ctx['reserve'](ctx['owner'], event['event_id'])
+            item = dict(provider=ctx['provider'], model=ctx['model'], kind=ctx['kind'], units=ctx['units'])
+            if ctx['reserve'](ctx['owner'], event['event_id'], item) and ctx['kind']=='video':
+                event['output_ms'] = None
         except Exception as exc:
             if getattr(exc, 'err_code', '') in ('auth_unavailable', 'quota_unavailable'):
                 persist(ctx['owner'], dict(event, status='failed', sequence=2))
@@ -79,7 +95,7 @@ def begin_request():
     ctx['request_started'] = True
 
 
-def note(status, task_id=''):
+def note(status, task_id='', resume=None):
     ctx = _context.get()
     if not ctx or not ctx.get('event'):
         return
@@ -87,6 +103,9 @@ def note(status, task_id=''):
     event.update(sequence=event['sequence'] + 1, status=status, updated_at=int(time.time()))
     if task_id:
         event['task_id'] = str(task_id)[:200]
+        if resume and ctx.get('retrieval'):
+            from .recovery import resume_fields
+            ctx['retrieval']['resume'] = resume_fields(resume)
     try:
         persist(ctx['owner'], event)
     except ValueError:
@@ -113,9 +132,17 @@ def snapshot():
     return dict(ctx['event']) if ctx and ctx.get('event') else None
 
 
-def complete_download(owner, event):
-    """Update the same generation attempt after retrieval, without counting another."""
+def download_event(event, path):
     updated = dict(event, sequence=event['sequence'] + 1, status='completed', updated_at=int(time.time()))
+    if 'output_ms' in updated and path:
+        from .billing_media import mp4_duration_ms
+        updated['output_ms'] = mp4_duration_ms(path) or updated['output_ms']
+    return updated
+
+
+def complete_download(owner, event, path=None):
+    """Update the same generation attempt after retrieval, without counting another."""
+    updated = download_event(event, path)
     try:
         persist(owner, updated)
     except ValueError:
@@ -124,19 +151,34 @@ def complete_download(owner, event):
 
 
 @contextmanager
-def tracking(assignment, task, reserve=None):
+def tracking(assignment, task, reserve=None, run=None):
     if not assignment:
         yield
         return
-    token = _context.set(dict(assignment, provider=task.provider, model=task.model, kind=task.kind, reserve=reserve))
+    units = (getattr(task,'duration',0) or 5) if task.kind=='video' else 1
+    retrieval = None
+    if run is not None and task.kind == 'video':
+        retrieval = dict(batch=run.id, idx=task.idx, dest=task.dest, label=run.label,
+                         created=int(run.started), resume={}, public_model=run.cfg.get('_public_model', ''))
+    token = _context.set(dict(assignment, provider=task.provider, model=task.model, kind=task.kind,
+                              units=units, reserve=reserve, retrieval=retrieval))
     try:
         yield
         event = snapshot()
         if event:
+            if 'output_ms' in event:
+                from .billing_media import mp4_duration_ms
+                _context.get()['event']['output_ms'] = mp4_duration_ms(task.dest)
             note('completed', (task.meta or {}).get('task_id', ''))
-    except Exception:
+    except Exception as exc:
         event = snapshot()
-        if event and event['status'] not in ('failed', 'unknown'):
+        status = getattr(exc, 'status', 0)
+        rejected = (event and event['status']=='attempted' and not event['task_id']
+                    and isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 425))
+        if event and (rejected or getattr(exc, 'not_submitted', False) or getattr(exc, 'provider_task_failed', False)
+                      or getattr(exc, 'err_code', '') == 'relay_not_submitted'):
+            note('failed')
+        elif event and event['status'] not in ('failed', 'unknown'):
             note('pending' if event['task_id'] else 'unknown')
         raise
     finally:

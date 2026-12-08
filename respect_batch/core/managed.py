@@ -14,7 +14,7 @@ import requests
 from . import distribution, paths, managed_usage, production_diagnostics, login_diagnostics, task_history
 
 AUTH_URL = 'https://login.respect.chat'
-VERSION = '2026.11.25.2'
+VERSION = '2026.12.07.1'
 COOKIE = 'respect_batch_login'
 
 
@@ -51,6 +51,7 @@ class Manager:
         self.lock = threading.RLock()
         self.tokens = None
         self.quota_protocol = False
+        self.billing_protocol = False
         self.user = None
         self._diagnostic_owner = None
         self.local_session = ''
@@ -103,6 +104,7 @@ class Manager:
             self._headers = build_headers()
         headers = dict(self._headers)
         headers['X-Respect-Quota'] = '1'
+        headers['X-Respect-Billing'] = '1'
         headers['X-Respect-Relay'] = '1'
         headers["X-Respect-Reference-Routing"] = "1"
         if request_id:
@@ -232,6 +234,7 @@ class Manager:
                 self.adapter_config = copy.deepcopy(adapter)
             self.user = user
             self.quota_protocol = result.get('quota_protocol') == 1
+            self.billing_protocol = result.get('billing_protocol') == 1
             self.until = time.monotonic() + 60
 
     def matches(self, cookie):
@@ -263,7 +266,7 @@ class Manager:
                     m['route']['_usage'] == assignment for m in self.profile['models']):
                 raise LoginRequired('账号或 Key 授权已变化，尚未提交的任务已停止', 'assignment_changed', 403)
 
-    def reserve_quota(self, owner, event_id):
+    def reserve_quota(self, owner, event_id, item=None):
         from .apiutil import ApiError, TASK_FATAL
         with self.lock:
             if not self.user or self.user['id'] != owner:
@@ -273,7 +276,10 @@ class Manager:
             try:
                 for attempt in range(2):
                     try:
-                        result = self.post('quota/reserve', dict(device_id=self.device_id(), event_id=event_id),
+                        body = dict(device_id=self.device_id(), event_id=event_id)
+                        if self.billing_protocol:
+                            body['item'] = item
+                        result = self.post('quota/reserve', body,
                                            self.tokens['access_token'])
                         break
                     except LoginRequired as exc:
@@ -284,6 +290,7 @@ class Manager:
                 raise ApiError(str(exc), kind=TASK_FATAL, err_code=exc.code) from None
             if result.get('reserved') is not True or result.get('event_id') != event_id:
                 raise ApiError('服务端未确认生成额度，任务尚未提交', kind=TASK_FATAL, err_code='quota_unavailable')
+            return self.billing_protocol
 
     def snapshot(self):
         from . import config
@@ -347,12 +354,15 @@ class Manager:
                 managed_usage.acknowledge(owner, events)
 
     def storage_ticket(self, cfg, data, mime):
+        return self.sign_storage(cfg, hashlib.sha256(data).hexdigest(), len(data), mime)
+
+    def sign_storage(self, cfg, digest, size, mime):
         with self.lock:
             self.require()
             if self.user['id'] != cfg.get('owner'):
                 raise LoginRequired('参考图属于另一个登录账号，请重新创建任务')
             return self.post('storage/sign', dict(device_id=self.device_id(), revision=cfg.get('revision', ''),
-                sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), content_type=mime), self.tokens['access_token'])
+                sha256=digest, bytes=size, content_type=mime), self.tokens['access_token'])
 
     def start_sender(self):
         if self._worker_started:

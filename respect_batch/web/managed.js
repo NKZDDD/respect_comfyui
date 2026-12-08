@@ -66,6 +66,7 @@ async function managedStatus(load=false){
     if(!state.ok)throw new Error();
     if(!state.authenticated){
       lastPageState='';
+      resetHistory();
       resetRuns();
       window.BatchModelStats?.reset();
       document.body.classList.add('managed-locked');

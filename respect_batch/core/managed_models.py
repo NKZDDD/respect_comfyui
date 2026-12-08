@@ -3,7 +3,7 @@ import copy
 import hashlib
 from urllib.parse import urlsplit
 
-from . import config, model_catalog, providers, network
+from . import config, model_catalog, providers, network, provider_relay
 
 KEY_FIELDS = ('api_key', 'image_1k_api_key', 'image_4k_api_key', 'video_api_key')
 
@@ -76,6 +76,8 @@ def build(owner, configs, storage):
                         if opts.get('refs_unlimited'):
                             opts['max_refs'] = None
                         opts = {k: copy.deepcopy(v) for k, v in opts.items() if k in OPTION_KEYS}
+                        if kind == 'video' and provider_relay.route(row[field]):
+                            opts['video_upload_route'] = provider_relay.reference_rules(row[field]).get(model, 'auto')
                         inst = cls()
                         opts['ref_mode'] = 'url' if inst.needs_url(model, kind) else inst.ref_mode
                         if field == 'image_1k_api_key':

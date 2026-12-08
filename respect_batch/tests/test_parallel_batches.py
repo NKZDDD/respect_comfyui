@@ -19,7 +19,8 @@ def test_two_models_through_managed_page(online, monkeypatch, tmp_path):
     finish = {model: threading.Event() for model in entered}
     seen = []
 
-    def generate(provider, task, run, log, refs):
+    def generate(provider, task, run, log, refs, audio_urls):
+        assert not audio_urls
         seen.append((task.model, provider.session.api_key))
         entered[task.model].set()
         assert finish[task.model].wait(30)
