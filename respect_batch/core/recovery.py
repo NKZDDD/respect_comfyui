@@ -10,7 +10,7 @@ import uuid
 
 from . import managed, managed_usage, network, paths, production_diagnostics, provider_relay, providers, task_history
 from .apiutil import _check_saved
-from .store import LOCK, read_json, write_json
+from .store import LOCK, read_manifest, write_json
 
 _lock = threading.Lock()
 _fetching = set()
@@ -41,11 +41,18 @@ def _protocol(event, ctx):
 
 
 def _records(owner, *, event_id='', task_id=''):
-    sql = ("SELECT r.payload,t.context,t.saved FROM reports r LEFT JOIN retrieval t "
-           "ON r.owner=t.owner AND r.event_id=t.event_id WHERE r.owner=? "
-           "AND json_extract(r.payload,'$.kind')='video' AND json_extract(r.payload,'$.task_id')<>'' "
-           "AND (json_extract(r.payload,'$.status') IN ('pending','unknown') OR t.saved<>'')")
-    args = [owner]
+    # Drive the query from pending + previously saved tasks, not the entire
+    # history. The status predicate matches the outbox partial index.
+    sql = """WITH candidates AS (
+          SELECT event_id FROM reports WHERE owner=?
+          AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.status') END IN ('pending','unknown')
+          UNION SELECT event_id FROM retrieval WHERE owner=? AND saved<>'')
+        SELECT r.payload,t.context,t.saved FROM candidates c
+        CROSS JOIN reports r ON r.owner=? AND r.event_id=c.event_id
+        LEFT JOIN retrieval t ON r.owner=t.owner AND r.event_id=t.event_id
+        WHERE CASE WHEN json_valid(r.payload) THEN json_extract(r.payload,'$.kind') END='video'
+          AND json_extract(r.payload,'$.task_id')<>''"""
+    args = [owner, owner, owner]
     if event_id:
         sql += ' AND r.event_id=?'
         args.append(event_id)
@@ -109,7 +116,7 @@ def _update_history(owner, event, ctx, dest, live, success):
         return
     manifest = Path(paths.runs_dir()) / rid / 'manifest.json'
     with LOCK:
-        doc = read_json(str(manifest), {})
+        doc = read_manifest(str(manifest), {})
         if doc.get('account_id') != owner:
             return
         row = next((t for t in doc['tasks'] if t['idx'] == ctx['idx']), None)

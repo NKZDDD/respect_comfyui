@@ -37,9 +37,9 @@ def test_copy_failed_outputs_into_separate_editable_draft(online, monkeypatch, t
                 duration=15, ratio='9:16', out_dir=str(tmp_path/'outputs'),
                 tasks=[dict(prompt='长提示词'*90, refs=[item]), dict(prompt='另一条', refs=[])])
     run = batch.Run(batch.build_tasks(spec), spec, dict(_public_model=model['id'], _usage={'owner':'account-a'}))
-    for task, status in zip(run.tasks, ['完成', '失败', '未发', '进行中']):
+    for task, status in zip(run.tasks, ['完成', '失败', '未发', '失败']):
         task.status = status
-    run.tasks[1].usage = {'status':'pending'}
+    run.tasks[3].usage = {'status':'pending', 'task_id':'original-id'}
     run.write_manifest()
     doc = read_json(run.manifest_path)
     assert doc.pop('public_model') == model['id']
@@ -65,7 +65,10 @@ def test_copy_failed_outputs_into_separate_editable_draft(online, monkeypatch, t
             with context.expect_page() as opened:
                 source.get_by_role('link', name='将失败或未发任务复制到新批次（2 条）').click()
             draft = opened.value
-            playwright.expect(draft.locator('#retryDraftNotice')).to_contain_text('再次扣费')
+            playwright.expect(source.locator('#historyRows')).to_contain_text('1 条需先核对原任务')
+            playwright.expect(source.locator('#historyRows')).to_contain_text('待取回')
+            playwright.expect(draft.locator('#retryDraftNotice')).to_contain_text('已复制 2 条')
+            assert '再次扣费' not in draft.locator('#retryDraftNotice').inner_text()
             actual = draft.evaluate('buildSpec()')
             assert actual['model'] == model['id'] and actual['duration'] == 15 and actual['repeat'] == 1
             assert [(t['prompt'], t['refs']) for t in actual['tasks']] == [
@@ -78,6 +81,12 @@ def test_copy_failed_outputs_into_separate_editable_draft(online, monkeypatch, t
             draft.reload()
             playwright.expect(draft.locator('#cards textarea')).to_have_count(2)
             assert draft.evaluate('buildSpec()') == actual
+            with context.expect_page() as opened:
+                source.get_by_role('link', name='仍要重新生成（可能再次计费）').click()
+            draft = opened.value
+            playwright.expect(draft.locator('#retryDraftNotice')).to_contain_text('再次扣费')
+            actual = draft.evaluate('buildSpec()')
+            assert len(actual['tasks']) == 1 and actual['tasks'][0]['prompt'] == '另一条'
             draft.once('dialog', lambda d:d.dismiss())
             draft.locator('#btnRun').click()
             assert not starts
@@ -97,6 +106,67 @@ def test_copy_failed_outputs_into_separate_editable_draft(online, monkeypatch, t
             playwright.expect(incomplete.locator('#retryDraftNotice')).to_contain_text('缺少本地参考视频或音频')
             playwright.expect(incomplete.locator('#btnRun')).to_be_disabled()
             assert len(starts) == 1
+            browser.close()
+    finally:
+        httpd.shutdown()
+        worker.join(3)
+        httpd.server_close()
+
+
+def test_copy_completed_batch_from_progress_and_saved_history(online, monkeypatch, tmp_path):
+    from core import assets, batch, distribution, managed, release, server
+    from tools.build_managed import page as managed_page
+
+    _, state = online
+    monkeypatch.setattr(distribution, 'page', managed_page)
+    model = next(r for r in release.catalog() if r['kind'] == 'image')
+    rows = [dict(prompt=f'产品 {i} 的完整提示词', refs=[assets.save(bytes([i]), f'{i}.png')['path']])
+            for i in range(6)]
+    spec = dict(kind='image', provider=model['provider'], model=model['model'],
+                out_dir=str(tmp_path/'成品'), tasks=rows)
+    run = batch.Run(batch.build_tasks(spec), spec, dict(_public_model=model['id'], _usage={'owner':'account-a'}))
+    for task in run.tasks:
+        task.status = '完成'
+        task.usage = {'status':'completed'}
+    run.status = '已完成'
+    run.write_manifest()
+    monkeypatch.setattr(server, '_RUNS', {run.id:run})
+    httpd = server.serve(port=0)
+    worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+    worker.start()
+    url = f'http://127.0.0.1:{httpd.server_port}'
+    starts = []
+    def start(route):
+        starts.append(route.request.post_data_json)
+        route.fulfill(json=dict(ok=False, msg='测试拦截提交'))
+    try:
+        with playwright.sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            context = browser.new_context()
+            context.add_cookies([dict(name=managed.COOKIE, value=state['cookie'].split('=',1)[1], url=url)])
+            context.route('**/api/start', start)
+            source = context.new_page()
+            source.goto(url)
+            source.locator('#cards textarea').fill('另一份草稿')
+            source.locator('#btnAdd').click()
+            original = source.evaluate('buildSpec()')
+            for entry in ('#progCard', '#historyRows'):
+                if entry == '#historyRows':
+                    server._RUNS.clear()  # after restart only the on-disk manifest remains
+                    source.locator('#btnHistory').click()
+                with context.expect_page() as opened:
+                    source.locator(entry).get_by_role('link', name='复制整批到新批次').click()
+                draft = opened.value
+                playwright.expect(draft.locator('#retryDraftNotice')).to_contain_text('已复制 6 条到新草稿')
+                assert '待确认' not in draft.locator('#retryDraftNotice').inner_text()
+                actual = draft.evaluate('buildSpec()')
+                assert actual['model'] == model['id'] and actual['tasks'] == rows
+                assert actual['repeat'] == 1 and Path(actual['out_dir']).parent == tmp_path/'成品'
+                assert source.evaluate('buildSpec()') == original
+                assert not starts
+            draft.locator('#btnRun').click()
+            playwright.expect(draft.locator('#keyWarn')).to_contain_text('测试拦截提交')
+            assert len(starts) == 1 and starts[0]['spec'] == actual
             browser.close()
     finally:
         httpd.shutdown()

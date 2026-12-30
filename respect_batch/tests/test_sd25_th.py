@@ -31,9 +31,10 @@ def test_sd25_balanced_uses_duration_and_bare_reference_arrays():
     assert 'input_reference' not in one and 'extra' not in one
 
 
-@pytest.mark.parametrize('resolution',['1K','4K'])
+@pytest.mark.parametrize('model',['gpt-image-2-th','gpt-image-2.6-sunburst'])
+@pytest.mark.parametrize('resolution',['1K','2K','4K'])
 @pytest.mark.parametrize('count',[0,11])
-def test_th_resolution_and_all_multipart_references(resolution,count,monkeypatch):
+def test_th_resolution_and_all_multipart_references(model,resolution,count,monkeypatch):
     p=ChaomoProvider()
     b=io.BytesIO();Image.new('RGB',(24,24),'blue').save(b,'PNG')
     ref='data:image/png;base64,'+base64.b64encode(b.getvalue()).decode()
@@ -44,7 +45,7 @@ def test_th_resolution_and_all_multipart_references(resolution,count,monkeypatch
     monkeypatch.setattr(p.session,'request',request)
     monkeypatch.setattr(p.session,'save_item',lambda *a,**kw:None)
     monkeypatch.setattr(p,'check_meta',lambda *a,**kw:None)
-    p.generate_image(ImageTask('test',model='gpt-image-2-th',size='16:9',refs=[ref]*count,
+    p.generate_image(ImageTask('test',model=model,size='16:9',refs=[ref]*count,
         extra={'resolution':resolution}),'unused.png',log=lambda _:None)
     if count:
         assert len([v for k,v in seen['files'] if k=='image[]'])==count

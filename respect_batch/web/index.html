@@ -113,6 +113,7 @@
   .wrapbox{max-height:44vh;overflow:auto;border:1px solid var(--line);border-radius:8px}
   .s-待跑{color:var(--dim)} .s-进行中{color:var(--run);font-weight:700}
   .s-完成{color:var(--ok);font-weight:700} .s-失败{color:var(--bad);font-weight:700}
+  .s-待取回,.s-待确认{color:#99620a;font-weight:700}
   .s-跳过{color:var(--warn)} .s-未发{color:var(--dim)}
   pre.log{margin:0;padding:10px;max-height:30vh;overflow:auto;background:var(--soft);
       border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.6;
@@ -293,6 +294,7 @@
       <button id="btnStop" class="mini hide">停止此批次</button>
       <button id="btnNewBatch" class="mini">新建空白批次</button>
       <button id="btnRunInputs" class="mini">查看本批提示词与配图</button>
+      <span id="copyBatchAction" hidden></span>
     </div>
     <div class="pills" id="pills"></div>
     <div class="bar"><i id="barFill" style="width:0"></i></div>
@@ -1069,6 +1071,7 @@ async function startRun(){
 }
 function clearRunView(){
   LOGN=0;
+  $('#copyBatchAction').hidden=true;
   for(const selector of ['#logBox','#taskBody','#runMsg','#pills']) $(selector).replaceChildren();
   $('#barFill').style.width='0';
   $('#btnStop').classList.add('hide');
@@ -1086,13 +1089,25 @@ function selectRun(id){
 let historyRequest=0;
 const historyDialog=$('#historyDialog'), historyPicker=$('#historyPicker');
 const canCopyTask=t=>t.status==='失败'||t.status==='未发';
-function retryDraftLink(runId,idx,label){
+function originalState(t){
+  if(!canCopyTask(t))return '';
+  if(t.original_state)return t.original_state;
+  if(t.can_retry_download || (t.usage?.status==='pending' && t.usage.task_id))return '待取回';
+  if(t.check_original || ['pending','unknown','submitted','completed'].includes(t.usage?.status)
+     || /结果待确认|结果下载失败|待取回|确认没扣过钱/.test(t.error||''))return '待确认';
+  return '';
+}
+const canBatchRetry=t=>canCopyTask(t)&&!originalState(t);
+const allCompleted=tasks=>tasks.length>0 && tasks.every(t=>t.status==='完成');
+function batchDraftLink(runId,label,options={}){
   const link=el('a','retry-draft-link',label);
-  const hash=new URLSearchParams({'retry-batch':runId});
-  if(idx!=null)hash.set('row',idx);
+  const hash=new URLSearchParams({'retry-batch':runId,...options});
   link.href='#'+hash; link.target='_blank'; link.rel='noopener';
   link.title='在新标签页打开可编辑的草稿';
   return link;
+}
+function completedBatchLink(runId){
+  return batchDraftLink(runId,'复制整批到新批次',{scope:'completed'});
 }
 async function openRetryDraft(){
   const request=new URLSearchParams(location.hash.slice(1));
@@ -1104,7 +1119,9 @@ async function openRetryDraft(){
     const data=await api('/api/batch-history?run_id='+encodeURIComponent(runId));
     if(ownerKey!==draftKey)return;
     if(!data.ok)throw Error(data.msg||'无法读取原批次');
-    const rows=data.tasks.filter(t=>canCopyTask(t)&&(!request.has('row')||String(t.idx)===request.get('row')));
+    const copyCompleted=request.get('scope')==='completed';
+    if(copyCompleted && !allCompleted(data.tasks))throw Error('此批次还有未完成的任务，请核对原批次状态。');
+    const rows=copyCompleted ? data.tasks : data.tasks.filter(t=>request.has('row') ? canCopyTask(t)&&String(t.idx)===request.get('row') : canBatchRetry(t));
     if(!rows.length)throw Error('所选任务的状态已更新，没有需要重跑的任务。');
     const missing=(refs)=>refs.filter(r=>!r.path).map(r=>r.name);
     const videos=data.videos||[], audios=data.audios||[];
@@ -1131,7 +1148,7 @@ async function openRetryDraft(){
     $('#prov').value=provider; onProv();
     $('#kind').value=s.kind; onKind();
     $('#model').value=model; onModel();
-    // Failed outputs are already expanded. Keep their resolved references and give this draft fresh filenames.
+    // History rows are already expanded. Preserve their resolved references and use fresh filenames.
     const folder='重跑-'+runId.slice(-4)+'-'+crypto.randomUUID().slice(0,8);
     const child=dir=>dir.replace(/[\\/]+$/,'')+(dir.includes('\\')?'\\':'/')+folder;
     const root=s.out_dir||$('#outDir').value;
@@ -1139,8 +1156,8 @@ async function openRetryDraft(){
       ...(t.out_dir && t.out_dir!==root?{output_folder:child(t.out_dir)}:{})}));
     VIDEO_REFS=videos; AUDIO_REFS=audios;
     const changed=applyRunSettings({...s,out_dir:child(root),repeat:1,skip_existing:true});
-    retryDraftNote=rows.some(t=>t.check_original)?'原任务有结果待确认或待取回。请先核对原任务；重新生成可能再次扣费。':'';
-    const note=['已复制 '+rows.length+' 条到新草稿。',retryDraftNote,
+    retryDraftNote=!copyCompleted && rows.some(t=>t.check_original)?'原任务有结果待确认或待取回。请先核对原任务；重新生成可能再次扣费。':'';
+    const note=['已复制 '+rows.length+' 条到新草稿。',copyCompleted?'提交新批次后将按新任务计费。':retryDraftNote,
       changed.length?'当前模型已调整可选参数，请核对原值 '+changed.join('、')+'。':''].filter(Boolean).join(' ');
     msg('#retryDraftNotice',!retryDraftNote&&!changed.length,note);
     render(); drawLibraries(); drawVideoRefs(); updateGo(); saveDraft();
@@ -1205,8 +1222,11 @@ async function viewHistoryInputs(){
     if(!d.ok)throw Error(d.msg);
     notice.textContent=d.full_prompts?'':'旧版记录每条最多保留 200 个字符。';
     const fragment=document.createDocumentFragment();
-    const failed=d.tasks.filter(canCopyTask);
-    if(failed.length)fragment.append(retryDraftLink(historyPicker.value,null,'将失败或未发任务复制到新批次（'+failed.length+' 条）'));
+    const failed=d.tasks.filter(canBatchRetry);
+    const waiting=d.tasks.filter(originalState).length;
+    if(waiting)fragment.append(el('p','s-待确认',waiting+' 条需先核对原任务，已从批量重跑中排除。可按原号取回视频，单独新建会再次提交。'));
+    if(allCompleted(d.tasks))fragment.append(completedBatchLink(historyPicker.value));
+    if(failed.length)fragment.append(batchDraftLink(historyPicker.value,'将失败或未发任务复制到新批次（'+failed.length+' 条）'));
     for(const [index,ref] of (d.videos||[]).entries()){
       const item=el('article');item.append(el('strong','','批次参考视频 '+(index+1)+' · '+ref.name));
       if(ref.path)item.append(videoPreview(ref.path));
@@ -1223,8 +1243,8 @@ async function viewHistoryInputs(){
     }
     for(const task of d.tasks){
       const item=el('article');
-      item.append(el('strong','','任务 '+task.idx+(task.status?' · '+task.status:'')));
-      if(canCopyTask(task))item.append(' ',retryDraftLink(historyPicker.value,task.idx,'复制此条到新批次'));
+      item.append(el('strong','','任务 '+task.idx+(task.status?' · '+(originalState(task)||task.status):'')));
+      if(canCopyTask(task))item.append(' ',batchDraftLink(historyPicker.value,originalState(task)?'仍要重新生成（可能再次计费）':'复制此条到新批次',{row:task.idx}));
       item.append(el('p','',task.prompt));
       const images=el('div','thumbs');
       task.images.forEach((ref,index)=>{
@@ -1305,13 +1325,22 @@ async function poll(){
 }
 function drawRun(d){
   const c=d.counts, done=c['完成']+c['失败']+c['未发']+c['跳过'];
+  const held={'待确认':0,'待取回':0}, actual={...c};
+  for(const t of d.tasks){
+    const state=originalState(t);
+    if(state){held[state]++;actual[t.status]--;}
+  }
+  const copyAction=$('#copyBatchAction');
+  copyAction.hidden=!allCompleted(d.tasks);
+  if(!copyAction.hidden)copyAction.replaceChildren(completedBatchLink(d.id));
   $('#pills').innerHTML='';
   // 「未发」单独一格，别并进失败：整批停下来时它们一条都没发出去、没扣钱，
   // 报成失败会让人以为被扣了那么多次，然后去查账单。
   [['总数',c['总数'],''],['完成',c['完成'],'s-完成'],['进行中',c['进行中'],'s-进行中'],
-   ['失败',c['失败'],'s-失败'],['未发',c['未发'],'s-未发'],
+   ['待确认',held['待确认'],'s-待确认'],['待取回',held['待取回'],'s-待取回'],
+   ['失败',actual['失败'],'s-失败'],['未发',actual['未发'],'s-未发'],
    ['跳过',c['跳过'],'s-跳过'],['待跑',c['待跑'],'s-待跑']].forEach(([k,v,cl])=>{
-    if(!v && (k==='未发'||k==='跳过')) return;
+    if(!v && (k==='未发'||k==='跳过'||k in held)) return;
     $('#pills').appendChild(el('span','pill '+cl, k+' '+v));
   });
   $('#pills').appendChild(el('span','pill', d.status+' · '+d.seconds+'s'));
@@ -1323,7 +1352,8 @@ function drawRun(d){
     const tr=el('tr');
     tr.appendChild(el('td','',String(t.idx)));
     tr.appendChild(el('td','',t.prompt));
-    tr.appendChild(el('td','s-'+t.status,t.status));
+    const state=originalState(t);
+    tr.appendChild(el('td','s-'+(state||t.status),state||t.status));
     tr.appendChild(el('td','',t.seconds?t.seconds+'s':''));
     tr.appendChild(el('td','',t.attempts?String(t.attempts):''));
     const last=el('td','', t.error || '');
@@ -1332,8 +1362,8 @@ function drawRun(d){
       const suffix=t.dest.slice(root.length);
       last.textContent=root && t.dest.startsWith(root) && /^[\\/]/.test(suffix) ? suffix.slice(1) : t.dest;
     }
-    if(t.error) last.className='s-失败';
-    if(canCopyTask(t))last.append(document.createElement('br'),retryDraftLink(d.id,t.idx,'复制到新批次'));
+    if(t.error) last.className='s-'+(state||'失败');
+    if(canCopyTask(t))last.append(document.createElement('br'),batchDraftLink(d.id,state?'仍要重新生成（可能再次计费）':'复制到新批次',{row:t.idx}));
     if(t.can_retry_download){
       const retry=el('button','mini','仅重新下载');
       retry.style.display='block';retry.style.marginTop='8px';

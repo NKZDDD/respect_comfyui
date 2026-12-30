@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import hashlib
+import json
 import random
 import re
 import threading
@@ -34,7 +35,7 @@ from . import accounts, config, distribution, paths, providers, refs, release, t
 from .apiutil import BATCH_FATAL, RETRYABLE, TASK_FATAL, ApiError
 from .limits import GATE, CancelledWhileWaiting
 from .providers.base import ImageTask, VideoTask
-from .store import append_jsonl, write_json
+from .store import append_jsonl, write_json, PROGRESS_FIELDS
 
 # 这几家的创建请求**一次都不能重投**（文档明写按次计费、不得自动重试）。
 # 重投的代价不是报错，是**再扣一次钱**，而且你不会知道。
@@ -261,13 +262,35 @@ class Run:
         self.ended = 0.0
         self._cancel = threading.Event()
         self._lock = threading.RLock()
-        self.media_lock = threading.Lock()
-        self.media_urls = {}
+        self.media_cache = refs.UploadCache()
+        self._journal_lock = threading.Lock()
+        self._journals = None
         self.logs: list = []
         self.log_path = os.path.join(paths.runs_dir(), self.id, "log.jsonl")
         self.manifest_path = os.path.join(paths.runs_dir(), self.id, "manifest.json")
 
     # -- 日志 ---------------------------------------------------------
+    def _append(self, path, row):
+        # During the worker pool lifetime, keep exactly one handle per journal.
+        # Flush each row immediately so a terminated process leaves it readable.
+        with self._journal_lock:
+            if self._journals is None:
+                return append_jsonl(path, row)
+            stream = self._journals.get(path)
+            if stream is None:
+                stream = self._journals[path] = open(path, 'a', encoding='utf-8')
+            stream.write(json.dumps(row, ensure_ascii=False) + '\n')
+            stream.flush()
+
+    def _close_journals(self):
+        with self._journal_lock:
+            streams, self._journals = self._journals, None
+            for stream in streams.values():
+                try:
+                    stream.close()
+                except OSError:
+                    pass  # The final manifest is still written independently.
+
     def log(self, text: str, idx: int = 0) -> None:
         text = release.redact(text, self._private_profile)
         row = {"t": time.strftime("%H:%M:%S"), "idx": idx, "text": str(text)}
@@ -277,7 +300,7 @@ class Run:
             if len(self.logs) > 4000:
                 del self.logs[:1000]
         try:
-            append_jsonl(self.log_path, row)
+            self._append(self.log_path, row)
         except Exception:                                   # noqa: BLE001
             pass
 
@@ -312,9 +335,19 @@ class Run:
                 "output_dirs": self.output_dirs,
                 "out_dir": self.out_dir if self.tasks else ""}, self._private_profile)
 
-    def write_manifest(self) -> None:
+    def checkpoint(self, task):
+        # One append per terminal task. Re-serializing all N prompts N times
+        # under the file lock made the final workers wait behind each other.
+        row = task.row()
+        row['history_sequence'] = task.history_sequence
+        entry = {k: row[k] for k in PROGRESS_FIELDS}
+        entry.update(id=self.id, idx=task.idx)
+        self._append(self.manifest_path + '.progress', release.redact(entry, self._private_profile))
+
+    def write_manifest(self, *, active=False, final_status=None) -> None:
         write_json(self.manifest_path, release.redact({
-            "id": self.id, "status": self.status, "message": self.message,
+            **({'_in_progress_v1': True} if active else {}),
+            "id": self.id, "status": final_status or self.status, "message": self.message,
             "account_id": self.cfg.get('_usage', {}).get('owner', ''),
             "public_model": self.cfg.get('_public_model', ''),
             # spec 里不落 lines（可能几百行）和任何凭据
@@ -384,6 +417,12 @@ class Run:
         return True
 
 
+def _video_task(task, resolved, media_refs):
+    return VideoTask(prompt=task.prompt, refs=resolved,
+                     duration=task.duration or 5, ratio=task.ratio or "9:16",
+                     model=task.model, resolution=task.resolution, extra={**task.extra, **media_refs})
+
+
 def _dispatch(prov, task: Task, run: Run, log: Callable, resolved: list, media_refs) -> dict:
     """按 kind 调对应的生成方法。参考图已经是这一家要的形式了。"""
     if task.kind == "image":
@@ -393,10 +432,7 @@ def _dispatch(prov, task: Task, run: Run, log: Callable, resolved: list, media_r
         return prov.generate_image(
             t, task.dest, log=log, cancel=run.cancelled,
             poll_timeout=int(run.spec.get("poll_timeout") or 900)) or {}
-    extra = {**task.extra, **media_refs}
-    t = VideoTask(prompt=task.prompt, refs=resolved,
-                  duration=task.duration or 5, ratio=task.ratio or "9:16",
-                  model=task.model, resolution=task.resolution, extra=extra)
+    t = _video_task(task, resolved, media_refs)
     return prov.generate_video(
         t, task.dest, log=log, cancel=run.cancelled,
         poll_timeout=int(run.spec.get("poll_timeout") or 2400)) or {}
@@ -414,6 +450,21 @@ def _tracked_dispatch(prov, task, run, log, resolved, media_refs):
         except managed.LoginRequired as exc:
             task.status = '未发'
             raise ApiError(str(exc), kind=BATCH_FATAL) from None
+    # YQ's catalog GET and pure body validation are safe before reservation.
+    # Older adapters cache the catalog on this same provider instance.
+    if (assignment and task.provider == 'yueqi' and task.kind == 'video'
+            and callable(getattr(prov, '_read_specs', None))
+            and callable(getattr(prov, 'build_video_body', None))):
+        try:
+            spec = prov._read_specs().get(task.model)
+            if spec is None:
+                raise ApiError(f'当前 YQ Key 未授权视频模型 {task.model}，请刷新模型或检查分配', kind=TASK_FATAL)
+            prov.build_video_body(_video_task(task, resolved, media_refs), spec)
+        except (ApiError, ValueError) as exc:
+            task.status = '未发'
+            raise ApiError(str(exc), kind=TASK_FATAL, err_code='local_validation') from exc
+        if run.cancelled():
+            raise CancelledWhileWaiting('此批次已停止，任务尚未提交')
     with managed_usage.tracking(assignment, task, reserve=managed.manager.reserve_quota, run=run):
         if assignment:
             # Some downloaded adapters use their own HTTP client. Reserve the
@@ -487,10 +538,10 @@ def _execute(run: Run, task: Task, prov, resolve: Callable, max_retry: int) -> N
                                     continue
                                 if mode != "client_r2":
                                     raise ApiError("该服务商的视频需走 R2，请管理员选择素材上传线路", kind=TASK_FATAL)
-                            with run.media_lock:
-                                if ref not in run.media_urls:
-                                    run.media_urls[ref] = upload(ref, run.cfg.get("upload") or {}, log=log)
-                                media_refs.setdefault(field, []).append(run.media_urls[ref])
+                            cfg = run.cfg.get("upload") or {}
+                            scope = (field, cfg.get("owner"), cfg.get("revision"))
+                            url = run.media_cache.file(ref, scope, lambda: upload(ref, cfg, log=log))
+                            media_refs.setdefault(field, []).append(url)
                 production_diagnostics.stage('submit')
 
                 pool = getattr(run, "account_pool", None)
@@ -520,7 +571,7 @@ def _execute(run: Run, task: Task, prov, resolve: Callable, max_retry: int) -> N
             return
         except ApiError as exc:
             task.error, task.error_kind = str(exc), exc.kind
-            if exc.err_code in ('quota_exhausted', 'money_exhausted', 'price_missing', 'billing_client_required'):
+            if exc.err_code in ('quota_exhausted', 'money_exhausted', 'price_missing', 'billing_client_required', 'usage_disk', 'local_validation'):
                 task.status, task.ended = '未发', time.time()
                 log(f'[{task.idx}] {exc}')
                 return
@@ -582,6 +633,9 @@ def _separate_outputs(run: Run, previous_runs) -> None:
     for previous in previous_runs:
         active = previous.status in ("排队中", "跑批中", "下载中")
         for task in previous.tasks:
+            if not (active or task.download_retry or (
+                    previous.output_route != run.output_route and task.status in ("完成", "跳过"))):
+                continue
             path = os.path.normcase(os.path.realpath(task.dest))
             if active or task.download_retry:
                 reserved.add(path)
@@ -591,10 +645,11 @@ def _separate_outputs(run: Run, previous_runs) -> None:
     for task in run.tasks:
         stem, ext = os.path.splitext(task.dest)
         model_path = f"{stem}_{route_tag}{ext}"
-        path = os.path.normcase(os.path.realpath(task.dest))
+        path = os.path.normcase(os.path.realpath(task.dest)) if reserved or other_models else None
         if path in other_models or os.path.isfile(model_path):
             task.dest = model_path
-            path = os.path.normcase(os.path.realpath(model_path))
+            if reserved:
+                path = os.path.normcase(os.path.realpath(model_path))
         if path in reserved:
             task.dest = f"{stem}_{run.id}{ext}"
 
@@ -699,7 +754,7 @@ def start(spec: dict, cfg: dict, *, previous_runs=()) -> Run:
         return stop_now('无法暂存本批任务记录，释放客户端数据盘空间后再提交')
 
     try:
-        run.write_manifest()
+        run.write_manifest(active=True)
     except OSError:
         return stop_now('无法保存本批提交记录，请检查客户端数据目录后重试')
 
@@ -709,12 +764,14 @@ def start(spec: dict, cfg: dict, *, previous_runs=()) -> Run:
         finally:
             run.save_history([t])
             try:
-                run.write_manifest()      # 每条落一次：中途被强杀也留得下结果
-            except Exception:             # noqa: BLE001
-                pass
+                run.checkpoint(t)
+            except (OSError, TypeError, ValueError):
+                run.log(f'[{t.idx}] 单条任务记录保存失败，批次结束时将重写完整记录。')
 
     def go() -> None:
         run.status = "跑批中"
+        with run._journal_lock:
+            run._journals = {}
         destinations = run.output_dirs[0] if len(run.output_dirs) == 1 else f"{len(run.output_dirs)} 个成品目录"
         run.log(f"开跑：{len(tasks)} 条，{workers} 路并发，{run.label}，输出到 {destinations}")
         try:
@@ -724,18 +781,36 @@ def start(spec: dict, cfg: dict, *, previous_runs=()) -> Run:
         except Exception as exc:                            # noqa: BLE001
             run.message = f"跑批异常：{exc}"
             run.log(run.message)
+        finally:
+            run._close_journals()
         run.ended = time.time()
         c = run.counts()
-        run.status = "已停止" if (run.stopped or run.cancelled()) else "已完成"
+        final_status = "已停止" if (run.stopped or run.cancelled()) else "已完成"
         if not run.message:
-            parts = [f"完成 {c['完成']}", f"失败 {c['失败']}"]
+            pending = sum(t.status == '失败' and bool(t.download_retry or
+                          (t.usage or {}).get('status') in ('pending','unknown','submitted','completed'))
+                          for t in run.tasks)
+            parts = [f"完成 {c['完成']}", f"失败 {c['失败']-pending}"]
+            if pending:
+                parts.append(f"需核对原任务 {pending}")
             if c["未发"]:
                 parts.append(f"未发 {c['未发']}（没扣钱）")
             if c["跳过"]:
                 parts.append(f"跳过 {c['跳过']}")
             run.message = "、".join(parts) + f"，共 {round(run.ended - run.started, 1)} 秒。"
         run.log(run.message)
-        run.write_manifest()
+        try:
+            run.write_manifest(final_status=final_status)
+        except (OSError, TypeError, ValueError):
+            run.message += ' 完整清单保存失败，请检查数据目录。已保存的单条记录仍可恢复。'
+            run.log(run.message)
+        else:
+            try:
+                os.remove(run.manifest_path + '.progress')
+            except OSError:
+                pass  # A complete manifest never replays leftover progress.
+        finally:
+            run.status = final_status
 
     threading.Thread(target=go, daemon=True).start()
     return run

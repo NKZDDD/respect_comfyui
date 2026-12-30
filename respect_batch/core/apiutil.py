@@ -1112,6 +1112,11 @@ class HttpSession:
                 data = resp.json() if resp.content else {}
                 # 有的中转站 HTTP 200 但 body 里带业务错误（余额不足最常见）
                 err = _body_error(data)
+                # A provider may give an ID alongside a provisional error.
+                # Keep it for the adapter instead of closing the attempt here.
+                if tracked and extract_task_id(data):
+                    managed_usage.response('POST', data)
+                    return data
                 if err:
                     kind = classify(200, err)
                     if tracked:
@@ -1150,13 +1155,34 @@ class HttpSession:
         # 而这段时间里那条任务在服务商那边可能早就跑完了。
         # （Gate 那家单独写轮询时就踩过这一课，这里补给所有走通用器的家。）
         fails, last_fail = 0, ""
+        transient_fails = 0
         while time.time() - start < timeout:
             if cancel and cancel():
                 raise ApiError("用户已取消")
             try:
                 data = self.request("GET", path_tpl.format(id=task_id), retries=1, timeout=60)
                 fails, last_fail = 0, ""
+                transient_fails = 0
             except ApiError as exc:
+                # A read-only status query can safely survive a temporary outage.
+                if (isinstance(exc.__cause__, requests.RequestException)
+                        or exc.status in (408, 429, 500, 502, 503, 504)):
+                    fails, last_fail = 0, ""
+                    transient_fails += 1
+                    if transient_fails >= 12:
+                        raise ApiError(f"连续 {transient_fails} 次网络或服务异常，请恢复连接后续查任务 {task_id}：{exc}",
+                                       status=0, kind=TASK_FATAL) from exc
+                    backoff = min(interval * (1 + transient_fails // 3), 30)
+                    delay = min(max(backoff, exc.retry_after or 0),
+                                max(0, timeout - (time.time() - start)))
+                    log(f"查询连接异常（第 {transient_fails} 次），{delay:g} 秒后续查原任务：{exc}")
+                    while delay > 0:
+                        if cancel and cancel():
+                            raise ApiError("用户已取消")
+                        time.sleep(min(delay, 1))
+                        delay -= 1
+                    continue
+                transient_fails = 0
                 fails += 1
                 if str(exc) == last_fail and fails >= 5:
                     stop = ApiError(

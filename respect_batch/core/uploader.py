@@ -248,7 +248,7 @@ def _managed_put(cfg, data, mime, label, log, *, ticket=None):
 
 
 def to_url(path: str, cfg: dict, *, project_root: str = "", max_side: int = 0,
-           fmt: str = "", log: Callable = print) -> str:
+           fmt: str = "", log: Callable = print, uploads=None) -> str:
     """本地图片 → 公网 URL。命中缓存就不重复上传。
 
     `max_side=0` 且 `fmt` 为空（默认）= **原样上传，一个字节都不改**。
@@ -260,6 +260,9 @@ def to_url(path: str, cfg: dict, *, project_root: str = "", max_side: int = 0,
         data, mime, _, _ = encode_ref(path, max_side=max_side, fmt=fmt)
         if len(data) > 25 * 1024 * 1024:
             raise ApiError('参考图超过后台上传限制，请缩小图片', kind=TASK_FATAL)
+        if uploads is not None:
+            key = ('bytes', cfg.get('owner'), cfg.get('revision'), mime, hashlib.sha256(data).digest())
+            return uploads.get(key, lambda: _managed_put(cfg, data, mime, '参考图', log))
         return _managed_put(cfg, data, mime, '参考图', log)
     if cfg.get("backend") == "aicopy":
         return _aicopy_url(path, cfg, max_side, fmt, log)

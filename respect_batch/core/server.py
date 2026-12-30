@@ -27,7 +27,7 @@ from pathlib import Path
 
 from . import (accounts, assets, batch, config, distribution, paths, providers,
                release, templates, uploader, model_catalog, managed, updates, network)
-from .store import read_json
+from .store import read_json, read_manifest
 
 _RUNS: dict[str, batch.Run] = {}
 _ACTIVE = {"跑批中", "排队中", "下载中"}
@@ -91,6 +91,9 @@ def _history_inputs(spec, public_model, rows, full_prompts):
                           or bool(row.get('can_retry_download'))
                           or any(word in error for word in ('结果待确认', '结果下载失败', '待取回', '确认没扣过钱')))
         tasks.append(dict(idx=row.get('idx'), prompt=row.get('prompt', ''), status=row.get('status', ''),
+                          original_state=('待取回' if row.get('can_retry_download') or (
+                              (row.get('usage') or {}).get('task_id') and (row.get('usage') or {}).get('status')=='pending')
+                              else '待确认') if check_original and row.get('status') in ('失败','未发') else '',
                           check_original=check_original, out_dir=os.path.dirname(row.get('dest') or ''),
                           images=_history_media(row.get('refs'), '外部参考图')))
     return dict(ok=True, settings=settings, full_prompts=full_prompts, tasks=tasks,
@@ -109,7 +112,8 @@ def _batch_history(cookie, run_id=''):
     def record(rid):
         if not re.fullmatch(r'[0-9]{8}-[0-9]{6}-(?:[0-9a-f]{4}|[0-9a-f]{12})', rid):
             return None
-        doc = read_json(str(root / rid / 'manifest.json'))
+        read = read_manifest if run_id else read_json
+        doc = read(str(root / rid / 'manifest.json'))
         if isinstance(doc, dict) and doc.get('id') == rid and (doc.get('account_id') or '') == owner:
             return doc
         return None

@@ -9,9 +9,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import paths
+from . import usage_delivery
 
 _context = contextvars.ContextVar('batch_usage', default=None)
 _lock = threading.RLock()
+_unwritten = {}
 _error = ''
 
 
@@ -20,38 +22,48 @@ def connection():
     path = Path(paths.data_dir()) / 'usage-outbox.sqlite3'
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=15)
-    db.execute('CREATE TABLE IF NOT EXISTS reports(owner TEXT,event_id TEXT,sequence INTEGER,payload TEXT,dirty INTEGER,PRIMARY KEY(owner,event_id))')
-    db.execute('CREATE TABLE IF NOT EXISTS retrieval(owner TEXT,event_id TEXT,context TEXT NOT NULL,'
-               'saved TEXT NOT NULL DEFAULT \'\',PRIMARY KEY(owner,event_id))')
     try:
+        usage_delivery.initialize(db, batch=True)
         with db:
             yield db
     finally:
         db.close()
 
 
-def persist(owner, event, *, saved_path=''):
+def persist(owner, event, saved_path='', retrieval=None):
     global _error
     try:
         with _lock, connection() as db:
-            db.execute('INSERT INTO reports VALUES(?,?,?,?,1) ON CONFLICT(owner,event_id) DO UPDATE SET '
-                       'sequence=excluded.sequence,payload=excluded.payload,dirty=1',
+            saved = db.execute('INSERT INTO reports VALUES(?,?,?,?,1) ON CONFLICT(owner,event_id) DO UPDATE SET '
+                       'sequence=excluded.sequence,payload=excluded.payload,dirty=1 '
+                       'WHERE reports.sequence<=excluded.sequence',
                        (owner, event['event_id'], event['sequence'], json.dumps(event)))
+            if not saved.rowcount:
+                _unwritten.pop((owner, event['event_id']), None)
+                return
             ctx = _context.get()
+            retrieval = retrieval or (ctx or {}).get('retrieval')
             if event['status'] in ('completed', 'failed') and not saved_path:
                 db.execute("DELETE FROM retrieval WHERE owner=? AND event_id=? AND saved=''",
                            (owner, event['event_id']))
-            elif ctx and ctx.get('retrieval') and event.get('task_id'):
+            elif retrieval and event.get('task_id'):
                 db.execute('INSERT INTO retrieval(owner,event_id,context) VALUES(?,?,?) '
                            'ON CONFLICT(owner,event_id) DO UPDATE SET context=excluded.context',
-                           (owner, event['event_id'], json.dumps(ctx['retrieval'])))
+                           (owner, event['event_id'], json.dumps(retrieval)))
             if saved_path:
                 db.execute("INSERT INTO retrieval(owner,event_id,context,saved) VALUES(?,?,'{}',?) "
                            "ON CONFLICT(owner,event_id) DO UPDATE SET saved=excluded.saved",
                            (owner, event['event_id'], saved_path))
-        _error = ''
+        with _lock:
+            key = owner, event['event_id']
+            if key in _unwritten and _unwritten[key][0]['sequence'] <= event['sequence']:
+                _unwritten.pop(key)
+            _error = ''
     except (OSError, sqlite3.Error):
-        _error = '用量记录暂存失败，请检查磁盘空间；已发任务不会重新提交'
+        with _lock:
+            retrieval = retrieval or (_context.get() or {}).get('retrieval')
+            _unwritten[owner, event['event_id']] = (dict(event), saved_path, retrieval)
+            _error = '用量记录暂存失败，请检查磁盘空间；已发任务不会重新提交'
         raise ValueError(_error) from None
 
 
@@ -72,15 +84,16 @@ def begin():
                  assignment_id=ctx['assignment_id'], key_id=ctx['key_id'], key_name=ctx['key_name'],
                  task_id='', status='attempted', resumed=False, started_at=now, updated_at=now)
     if ctx.get('reserve'):
+        from . import managed_usage
+        item = dict(provider=ctx['provider'], model=ctx['model'], kind=ctx['kind'], units=ctx['units'])
         try:
-            item = dict(provider=ctx['provider'], model=ctx['model'], kind=ctx['kind'], units=ctx['units'])
-            if ctx['reserve'](ctx['owner'], event['event_id'], item) and ctx['kind']=='video':
-                event['output_ms'] = None
-        except Exception as exc:
-            if getattr(exc, 'err_code', '') in ('auth_unavailable', 'quota_unavailable'):
-                persist(ctx['owner'], dict(event, status='failed', sequence=2))
-            raise
-    persist(ctx['owner'], event)  # Must succeed before a new billable request.
+            usage_delivery.reserve(managed_usage, ctx['owner'], event, ctx['reserve'], item)
+        except (sqlite3.Error, OSError) as exc:
+            from .apiutil import ApiError, TASK_FATAL
+            raise ApiError('无法写入用量记录，尚未提交。检查数据目录和磁盘空间后重试', kind=TASK_FATAL,
+                           err_code='usage_disk') from exc
+    else:
+        persist(ctx['owner'], event)
     ctx['event'] = event
     ctx['request_started'] = False
 
@@ -115,10 +128,10 @@ def note(status, task_id='', resume=None):
 def response(method, data):
     if not active():
         return
-    from .apiutil import extract_task_id, extract_status, FAIL_STATES
-    if extract_status(data) in FAIL_STATES:
-        note('failed')
-    elif method.upper() == 'POST':
+    # Query responses can be provisional. Only the adapter can confirm a
+    # terminal failure via task_failed(), after any provider-specific fallback.
+    from .apiutil import extract_task_id
+    if method.upper() == 'POST':
         note('submitted', extract_task_id(data))
 
 
@@ -175,7 +188,14 @@ def tracking(assignment, task, reserve=None, run=None):
         status = getattr(exc, 'status', 0)
         rejected = (event and event['status']=='attempted' and not event['task_id']
                     and isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 425))
-        if event and (rejected or getattr(exc, 'not_submitted', False) or getattr(exc, 'provider_task_failed', False)
+        # Older YQ adapters validate the catalog and video body before
+        # using the tracked HTTP transport. Opaque transports stay unknown.
+        from .apiutil import ApiError, TASK_FATAL
+        local_validation = (event and event['provider'] == 'yueqi' and not _context.get().get('request_started')
+                            and event['status'] == 'attempted' and not event['task_id']
+                            and isinstance(exc, ApiError) and exc.kind == TASK_FATAL
+                            and not getattr(exc, 'err_code', '') and not status)
+        if event and (local_validation or rejected or getattr(exc, 'not_submitted', False) or getattr(exc, 'provider_task_failed', False)
                       or getattr(exc, 'err_code', '') == 'relay_not_submitted'):
             note('failed')
         elif event and event['status'] not in ('failed', 'unknown'):
@@ -188,24 +208,33 @@ def tracking(assignment, task, reserve=None, run=None):
         _context.reset(token)
 
 
-def pending(owner):
+def _flush(owner):
+    with _lock:
+        for key, args in list(_unwritten.items()):
+            if key[0] == owner:
+                persist(owner, *args)
+
+
+def pending(owner, limit=20):
+    _flush(owner)
     with _lock, connection() as db:
-        return [json.loads(row[0]) for row in db.execute(
-            'SELECT payload FROM reports WHERE owner=? AND dirty=1 ORDER BY rowid LIMIT 20', (owner,))]
+        return usage_delivery.pending(db, owner, limit)
 
 
 def acknowledge(owner, events):
     with _lock, connection() as db:
-        for event in events:
-            db.execute('UPDATE reports SET dirty=0 WHERE owner=? AND event_id=? AND sequence=?',
-                       (owner, event['event_id'], event['sequence']))
+        usage_delivery.acknowledge(db, owner, events)
 
 
 def status(owner):
+    if not owner:
+        return {'pending': 0, 'error': _error}
     try:
         with _lock, connection() as db:
-            count = db.execute('SELECT COUNT(*) FROM reports WHERE owner=? AND dirty=1', (owner,)).fetchone()[0]
-        return {'pending': count, 'error': _error}
+            error = _error
+            if any(uid == owner for uid, _ in _unwritten):
+                error = '用量记录暂存失败，将在磁盘恢复后补报，请勿退出'
+            return usage_delivery.status(db, owner, error)
     except (OSError, sqlite3.Error):
         return {'pending': None, 'error': '用量记录目录不可用'}
 
@@ -213,7 +242,9 @@ def status(owner):
 def recover_interrupted(owner):
     """After a process restart, never present interrupted attempts as confirmed failures."""
     with _lock, connection() as db:
-        rows = db.execute('SELECT payload FROM reports WHERE owner=?', (owner,)).fetchall()
+        usage_delivery.recover(db, owner)
+        rows = db.execute("""SELECT payload FROM reports WHERE owner=?
+            AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.status') END IN ('attempted','submitted')""", (owner,)).fetchall()
         for row in rows:
             event = json.loads(row[0])
             if event['status'] in ('attempted', 'submitted'):

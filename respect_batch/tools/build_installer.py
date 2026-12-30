@@ -19,7 +19,7 @@ def build(payload, makensis):
     with output.open('rb') as fp:
         sha = hashlib.file_digest(fp, 'sha256').hexdigest()
     manifest = dict(application='batch', flavor='batch', version=info['version'], build_sha256=info['sha256'],
-                    sha256=sha, bytes=output.stat().st_size, url='', notes='可从进度表或历史批次将失败、未发任务复制到新草稿，保留原提示词、模型参数及参考图片、视频和音频。结果待确认时可先取回原视频，再决定是否重新生成。', mandatory=False)
+                    sha256=sha, bytes=output.stat().st_size, url='', notes='批量重跑自动排除待取回和待确认任务。保留原任务号，改善异常用量回传。合并同批重复图片上传，减少大批次写盘和网络等待。', mandatory=False)
     (payload / 'release.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     print(output)
     return manifest

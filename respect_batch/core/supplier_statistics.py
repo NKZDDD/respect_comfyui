@@ -22,6 +22,7 @@ STALE_AFTER = 900
 MAX_BYTES = 2 * 1024 * 1024
 MAX_MODELS = 5000
 SOURCES = {
+    'chenhuan': ('https://cfnodee963.top', '/api/models', 'task'),
     'zhongheng': ('https://www.yeepay.top', '/api/model-stats', 'task'),
     'ake': ('https://snumom.com', '/api/model_status', 'task'),
     'wuxianhuabu': ('https://videogogo.top', '/api/model-plaza/v1/models', 'task'),
@@ -103,7 +104,10 @@ def normalize(pid, payload, catalog=None):
         raise ValueError('invalid response')
     data = payload['data']
     rows, source_at = [], 0
-    if pid == 'zhongheng':
+    if pid == 'chenhuan':
+        for m in data:
+            rows.append(row(m['id'], m.get('success_rate'), basis='辰幻公布的模型成功率'))
+    elif pid == 'zhongheng':
         names = {str(m['id']): m['public_name'] for m in catalog['data']}
         source_at = timestamp(payload.get('generated_at'))
         for m in data:

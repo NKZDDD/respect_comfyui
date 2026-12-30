@@ -212,3 +212,28 @@ def test_shared_key_precedence_and_non_media_bindings_remain_safe(online):
         ('midjourney-new', 'image'), ('omni-fast', 'video')}
     assert all(r['route']['_usage']['key_id'] == 'key-1' for r in profile['models'])
     assert not profile['issues']
+
+
+def test_ake_video_endpoint_and_model_only_binding(online, monkeypatch):
+    manager, state = online
+    use_adapter(state, 'ake', 'AkeProvider')
+    grant = state['grants']['ake']['keys'][0]
+    grant.update(key_name='AK', base_url='https://upstream.invalid')
+    model = 'gemini-omni-1.2-flash'
+    calls = endpoint(monkeypatch, {'data': [
+        {'id': model, 'supported_endpoint_types': ['openai-video']},
+        {'id': 'gemini-omni-next', 'supported_endpoint_types': ['openai-video']},
+        {'id': 'gemini-flash', 'supported_endpoint_types': ['openai']},
+    ]})
+    manager.verify(refresh_models=True)
+    rows = {row['model']: row for row in release.catalog()}
+    assert set(rows) == {model, 'gemini-omni-next'}
+    assert all(row['kind'] == 'video' for row in rows.values())
+    assert rows[model]['options']['ratios'] == ['16:9', '9:16']
+    assert rows[model]['options']['durations'] == list(range(3, 16))
+    assert rows[model]['options']['max_refs'] is None
+    for binding in (model, 'wan3.0-video'):
+        grant['models'] = [binding]
+        manager.verify(refresh_models=True)
+        assert [(row['kind'], row['model']) for row in release.catalog()] == [('video', binding)]
+    assert len(calls) == 1

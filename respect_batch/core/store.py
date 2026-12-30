@@ -52,3 +52,35 @@ def append_jsonl(path: str, row: dict) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def read_manifest(path: str, default=None):
+    """Replay completed rows after an interrupted batch. Ignore a torn final line."""
+    with LOCK:
+        doc = read_json(path, default)
+        if not isinstance(doc, dict) or not doc.get('_in_progress_v1'):
+            return doc
+        by_idx = {t['idx']: t for t in doc['tasks']}
+        try:
+            with open(path + '.progress', 'rb') as f:
+                for raw in f:
+                    try:
+                        entry = json.loads(raw)
+                        if entry['id'] != doc['id']:
+                            continue
+                        row = by_idx.get(entry['idx'])
+                        if row is not None:
+                            row.update({k:entry[k] for k in PROGRESS_FIELDS if k in entry})
+                    except (TypeError, ValueError, KeyError):
+                        continue
+        except FileNotFoundError:
+            pass
+        doc.pop('_in_progress_v1')
+        counts = doc.get('counts', {})
+        for name in ('完成','失败','未发','进行中','待跑','跳过'):
+            counts[name] = sum(t.get('status') == name for t in by_idx.values())
+        return doc
+
+
+PROGRESS_FIELDS = ('status','error','error_kind','attempts','meta','usage',
+                   'can_retry_download','seconds','history_sequence')

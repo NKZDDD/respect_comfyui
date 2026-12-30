@@ -58,9 +58,14 @@ GEMINI_TH_RESOLUTIONS = {
     "gemini-3.1-flash-image-preview-th": ["512", "1K", "2K", "4K"],
     "gemini-nano-banana-2.1-th": ["512", "1K", "2K", "4K"],
     "nano-banana-2.1-th": ["512", "1K", "2K", "4K"],
+    "gemini-nano-banana-3": ["1K", "2K", "4K"],
 }
-IMAGE_MODELS = [
+TH_SIZED_MODELS = (
     "gpt-image-2-th", "gpt-image-2.5-th", "gpt-image-2.5-flare-th", "gpt-image-2.5-sunburst-th",
+    "gpt-image-2.6-sunburst",
+)
+IMAGE_MODELS = [
+    *TH_SIZED_MODELS,
     *IMAGE_25,
     # Native 三档：实拉确认还在。`gpt-image2-4K` 是 4K-Native 的 legacy_aliases，
     # 接口自己声明的，所以留着 —— 老项目的 tasks.json 里可能存着这个名字。
@@ -88,8 +93,6 @@ IMAGE_MODEL_OPTIONS = {
     for m in IMAGE_25
 }
 
-# 2026-09-22 /v1/models：TH 使用 size=1K/2K/4K，ratio 仍为画幅。
-TH_SIZED_MODELS = ("gpt-image-2-th", "gpt-image-2.5-th", "gpt-image-2.5-flare-th", "gpt-image-2.5-sunburst-th")
 for _model in TH_SIZED_MODELS:
     IMAGE_MODEL_OPTIONS[_model] = {"resolutions": ["1K", "2K", "4K"], "default_resolution": "1K"}
 IMAGE_MODEL_OPTIONS["gpt-image-1k-th"] = {"resolutions": ["1K"]}

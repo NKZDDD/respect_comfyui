@@ -18,10 +18,62 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
+from concurrent.futures import Future
 from typing import Callable
 
 from . import uploader
 from .apiutil import ApiError, TASK_FATAL, resolve_ref
+
+
+class UploadCache:
+    """One batch only. Join concurrent uploads without serializing unrelated files."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = {}
+
+    def get(self, key, upload):
+        with self._lock:
+            flight, expires = self._entries.get(key, (None, 0))
+            if flight is not None and expires > time.monotonic():
+                leader = False
+            else:
+                flight, leader = Future(), True
+                self._entries[key] = (flight, float('inf'))
+        if not leader:
+            return flight.result()
+        try:
+            url = upload()
+        except BaseException as exc:
+            with self._lock:
+                self._entries.pop(key, None)
+            flight.set_exception(exc)
+            raise
+        with self._lock:
+            self._entries[key] = (flight, time.monotonic() + 600)
+        flight.set_result(url)
+        return url
+
+    def file(self, path, scope, upload):
+        def stamp():
+            st = os.stat(path)
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        try:
+            version = stamp()
+        except OSError:
+            return upload()  # Let the uploader handle URLs and invalid paths.
+        key = ('file', scope, os.path.normcase(os.path.abspath(path)), version)
+
+        def checked():
+            url = upload()
+            if stamp() != version:
+                raise ApiError('上传期间参考文件发生变化，请检查后重试', kind=TASK_FATAL)
+            return url
+
+        return self.get(key, checked)
 
 
 def upload_config(cfg: dict, provider: str) -> dict:
@@ -61,6 +113,8 @@ def make_resolver(prov, model: str, media: str, upload_cfg: dict,
     need_bytes = prov.needs_bytes(model)
     can_url = prov.accepts_url(model, media)
     use_url = need_url or (have_store and can_url)
+    uploads = UploadCache()
+    scope = ('image', up.get('owner'), up.get('revision'), ref_side, ref_fmt)
 
     def resolve(src: str, log: Callable = print) -> str:
         src = (src or "").strip()
@@ -98,6 +152,9 @@ def make_resolver(prov, model: str, media: str, upload_cfg: dict,
             return path                       # provider 自己读字节塞 multipart
         if not use_url:
             return resolve_ref(path, "", max_side=ref_side, fmt=ref_fmt)
+        if up.get('backend') == 'managed':
+            return uploads.file(path, scope, lambda: uploader.to_url(
+                path, up, max_side=ref_side, fmt=ref_fmt, log=log, uploads=uploads))
         return uploader.to_url(path, up, max_side=ref_side, fmt=ref_fmt, log=log)
 
     return resolve
